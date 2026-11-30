@@ -77,6 +77,28 @@ TABLE_EXTRACTION_SCHEMA: Dict[str, Any] = {
     "required": ["title", "sheets"],
 }
 
+HYDROGEN_JUDGE_MODEL = "gemini-4-hydrogen"
+
+CONFLICT_JUDGE_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "fixes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "sheet_index": {"type": "integer"},
+                    "row": {"type": "integer"},
+                    "col": {"type": "integer"},
+                    "value": {"type": "string"},
+                },
+                "required": ["sheet_index", "row", "col", "value"],
+            },
+        }
+    },
+    "required": ["fixes"],
+}
+
 
 import threading
 
@@ -147,6 +169,15 @@ def _mark_key_cooldown(api_key: str, model_name: str, seconds: float) -> None:
             _KEY_COOLDOWN_UNTIL.get((api_key, model_name), 0.0),
             time.monotonic() + max(1.0, seconds),
         )
+
+
+def _has_healthy_key_for_model(all_keys: List[str], model_name: str) -> bool:
+    """检查指定模型是否至少还有 1 把未进入冷却期的 Key（用于 Hydrogen 免费额度用完时 0ms 快速跳过）。"""
+    if not all_keys:
+        return False
+    now = time.monotonic()
+    with _KEY_STATE_LOCK:
+        return any(_KEY_COOLDOWN_UNTIL.get((k, model_name), 0.0) <= now for k in all_keys)
 
 
 def _classify_429_reason(resp_text: str) -> str:
@@ -2345,6 +2376,17 @@ def merge_quotation_slices(
         for r in merged_sheet.get("rows") or []:
             plain_lines.append(" | ".join(r))
 
+    total_hydrogen_fixed = sum(int(sr.get("hydrogen_fixed_count") or 0) for sr in slice_results)
+    total_dict_precheck = sum(int(sr.get("dict_precheck_fixed_count") or 0) for sr in slice_results)
+    notice_str = (
+        f"长图已分 {len(slice_results)} 段高清切片提取并去重合并"
+        f"（共 {len(merged_sheet.get('rows') or [])} 行 · {'报价单模式' if is_quote_doc else '通用表格模式'}）"
+    )
+    if total_dict_precheck > 0:
+        notice_str += f" · 字典预消歧 {total_dict_precheck} 处"
+    if total_hydrogen_fixed > 0:
+        notice_str += f" · Hydrogen 旗舰复核修正 {total_hydrogen_fixed} 处"
+
     return {
         "title": quote_title,
         "quote_title": quote_title,
@@ -2357,7 +2399,9 @@ def merge_quotation_slices(
         "is_demo": bool(last_res.get("is_demo", False)),
         "detected_doc_type": detected_doc_type,
         "suggest_split_sheets": suggest_split,
-        "notice": f"长图已分 {len(slice_results)} 段高清切片提取并去重合并（共 {len(merged_sheet.get('rows') or [])} 行 · {'报价单模式' if is_quote_doc else '通用表格模式'}）",
+        "hydrogen_fixed_count": total_hydrogen_fixed,
+        "dict_precheck_fixed_count": total_dict_precheck,
+        "notice": notice_str,
     }
 
 
@@ -2425,6 +2469,7 @@ def _call_single_gemini_model(
     target_resolution: str = "ultra_high",
     deadline: Optional[float] = None,
     api_keys: Optional[List[str]] = None,
+    response_schema: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str, bool]:
     """
     调用单个 Gemini 模型（锁定 temperature=0.0 降低随机幻觉，支持多 Key 自动轮换、400 参数能力缓存与 RPM/RPD 精准区分）。
@@ -2473,7 +2518,7 @@ def _call_single_gemini_model(
             "response_format": {
                 "type": "text",
                 "mime_type": "application/json",
-                "schema": TABLE_EXTRACTION_SCHEMA,
+                "schema": response_schema or TABLE_EXTRACTION_SCHEMA,
             },
         }
         if not _API_REJECTS_GEN_CONFIG:
@@ -2557,6 +2602,8 @@ def _call_single_gemini_model(
             raw_json = resp.json()
             text_out = _extract_text_from_interactions_response(raw_json).strip()
             candidate_parsed = _parse_model_json(text_out)
+            if response_schema is not None:
+                return candidate_parsed, "", False
             sheets_val = candidate_parsed.get("sheets")
             has_rows = isinstance(sheets_val, list) and any(
                 isinstance(s, dict) and isinstance(s.get("rows"), list) and len(s["rows"]) > 0
@@ -2785,6 +2832,164 @@ def _cross_verify_dual_sheets(
     return conflict_count
 
 
+def _run_hydrogen_conflict_judge(
+    raw_sheets: List[Dict[str, Any]],
+    b64_data: str,
+    mime_type: str,
+    headers: Dict[str, str],
+    api_key: str,
+    api_keys: List[str],
+    deadline: float,
+    target_resolution: str = "ultra_high",
+) -> int:
+    """
+    旗舰第三裁决法官（gemini-4-hydrogen）：
+    仅在双 Flash Lite 交叉核验 + 云端字典预查后仍有未解决标黄格（如机型+入网号双空、内存/容量分歧、价格分歧）时触发 1 次轻量复核。
+    - 仅输出极短 JSON `{"fixes": [{"sheet_index", "row", "col", "value"}]}`，3~6 秒即可完成；
+    - 使用独立的 (api_key, gemini-4-hydrogen) 冷却池，免费额度耗尽或限流时自动静默跳过，绝不阻断主流程。
+    """
+    if not raw_sheets or not _has_healthy_key_for_model(api_keys, HYDROGEN_JUDGE_MODEL):
+        return 0
+    rem_sec = deadline - time.monotonic()
+    if rem_sec < 7.0:
+        return 0
+
+    unresolved_pos: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    grouped_rows: Dict[Tuple[int, int], List[Dict[str, Any]]] = {}
+    sheet_roles: Dict[int, Dict[str, Any]] = {}
+
+    for s_idx, sh in enumerate(raw_sheets):
+        sh_hdrs = sh.get("headers") or []
+        sh_rows = sh.get("rows") or []
+        sh_warns = sh.get("warnings") or []
+        if not sh_hdrs or not sh_rows or not sh_warns:
+            continue
+        sheet_roles[s_idx] = _detect_column_roles(sh_hdrs)
+        for w in sh_warns:
+            try:
+                r_i = int(w.get("row", -1))
+                c_i = int(w.get("col", -1))
+            except Exception:
+                continue
+            if 0 <= r_i < len(sh_rows) and 0 <= c_i < len(sh_hdrs):
+                unresolved_pos[(s_idx, r_i, c_i)] = w
+                grouped_rows.setdefault((s_idx, r_i), []).append(w)
+
+    if not grouped_rows:
+        return 0
+
+    # 每段切片最多集中复核前 18 行冲突，保证提示词紧凑、响应快
+    selected_row_keys = list(grouped_rows.keys())[:18]
+    selected_pos = {
+        (s_i, r_i, int(w["col"]))
+        for s_i, r_i in selected_row_keys
+        for w in grouped_rows[(s_i, r_i)]
+    }
+
+    prompt_blocks: List[str] = []
+    for s_idx, r_idx in selected_row_keys:
+        sh = raw_sheets[s_idx]
+        sh_hdrs = sh.get("headers") or []
+        sh_rows = sh.get("rows") or []
+        w_cols = {int(w["col"]): str(w.get("reason") or "") for w in grouped_rows[(s_idx, r_idx)]}
+
+        def _fmt_row(ri: int, mask_conflicts: bool = False) -> str:
+            r = sh_rows[ri]
+            parts = []
+            for ci, h in enumerate(sh_hdrs):
+                val = str(r[ci] if ci < len(r) else "").strip()
+                if mask_conflicts and ci in w_cols:
+                    parts.append(f"[{ci}:{h}]=???")
+                else:
+                    parts.append(f"[{ci}:{h}]={val or '(empty)'}")
+            return " | ".join(parts)
+
+        lines = [f"Case (sheet_index={s_idx}, row={r_idx}):"]
+        if r_idx > 0:
+            lines.append(f"  PrevRow: {_fmt_row(r_idx - 1)}")
+        lines.append(f"  Target : {_fmt_row(r_idx, mask_conflicts=True)}")
+        if r_idx + 1 < len(sh_rows):
+            lines.append(f"  NextRow: {_fmt_row(r_idx + 1)}")
+        for ci, reason in sorted(w_cols.items()):
+            col_name = sh_hdrs[ci] if ci < len(sh_hdrs) else f"col_{ci}"
+            lines.append(f"  NeedFix col={ci} ({col_name}): {reason}")
+        prompt_blocks.append("\n".join(lines))
+
+    judge_instruction = (
+        "You are a flagship third-opinion vision referee verifying specific ambiguous cells in a Chinese quotation/table image. "
+        "Two lightweight models disagreed on the cells marked '???' below. "
+        "Locate EACH exact target row in the image using its intact price numbers and PrevRow/NextRow context, read the TRUE cell values directly from the image pixels, and return ONLY the verified cells in `fixes`.\n"
+        "STRICT RULES:\n"
+        "1. Vertically merged model / network-code boxes apply to EVERY row inside that horizontal border box. If ONE merged network-code box has 2+ stacked codes (e.g. 'ABR-AL60' over 'ABR-AL90'), join them with a single space ('ABR-AL60 ABR-AL90')—NEVER split across rows.\n"
+        "2. Edition labels written INSIDE the capacity cell (e.g. '12+512' over '先锋版' -> '12+512 先锋版', or '12+512 艺术定制版', '16+512 尊享版') MUST stay inside the capacity column (`容量`), NOT moved into the model column.\n"
+        "3. Join wrapped lines inside a single cell with a single space (no literal '\\n'). Never output section headers like 'MATE系列' / 'A系列' as a model name.\n"
+        "4. Ignore faint diagonal watermarks. If a cell is genuinely cut off or unreadable in the image, OMIT it from `fixes` instead of guessing.\n\n"
+        + "\n\n".join(prompt_blocks)
+    )
+
+    req_timeout = min(16, max(6, int(rem_sec - 1.0)))
+    try:
+        judged, _, _ = _call_single_gemini_model(
+            HYDROGEN_JUDGE_MODEL,
+            judge_instruction,
+            b64_data,
+            mime_type,
+            headers,
+            api_key,
+            req_timeout,
+            target_resolution,
+            deadline,
+            api_keys,
+            response_schema=CONFLICT_JUDGE_SCHEMA,
+        )
+    except Exception:
+        return 0
+
+    if not isinstance(judged, dict):
+        return 0
+    fixes = judged.get("fixes")
+    if not isinstance(fixes, list):
+        return 0
+
+    invalid_vals = {"", "空", "未知", "无法识别", "不确定", "n/a", "null", "none", "???"}
+    fixed_positions: Dict[int, set] = {}
+    fixed_count = 0
+
+    for fx in fixes:
+        if not isinstance(fx, dict):
+            continue
+        try:
+            s_i = int(fx.get("sheet_index", -1))
+            r_i = int(fx.get("row", -1))
+            c_i = int(fx.get("col", -1))
+        except Exception:
+            continue
+        if (s_i, r_i, c_i) not in selected_pos:
+            continue
+        val = re.sub(r"\s+", " ", str(fx.get("value") or "")).strip()
+        if not val or val.lower() in invalid_vals:
+            continue
+        roles = sheet_roles.get(s_i) or {}
+        if roles.get("model_col") == c_i and _is_series_or_header_model(val):
+            continue
+        sh = raw_sheets[s_i]
+        rows = sh.get("rows") or []
+        if 0 <= r_i < len(rows) and 0 <= c_i < len(rows[r_i]):
+            rows[r_i][c_i] = val
+            fixed_positions.setdefault(s_i, set()).add((r_i, c_i))
+            fixed_count += 1
+
+    for s_i, pos_set in fixed_positions.items():
+        sh = raw_sheets[s_i]
+        sh["warnings"] = [
+            w
+            for w in (sh.get("warnings") or [])
+            if (int(w.get("row", -1)), int(w.get("col", -1))) not in pos_set
+        ]
+
+    return fixed_count
+
+
 def extract_tables_from_image(
     image_bytes: bytes,
     filename: str,
@@ -2797,6 +3002,8 @@ def extract_tables_from_image(
     prices_only: bool = False,
     doc_type: str = "auto",
     dual_verify: bool = False,
+    hydrogen_judge: bool = True,
+    dict_precheck_fn: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     核心图像表格提取函数（双模式自适应 + 双模型并发交叉核验 + 高可靠加固版）：
@@ -2872,6 +3079,7 @@ def extract_tables_from_image(
             "NEVER COPY SECTION HEADER AS MODEL NAME: Repeated green sub-header labels ending in '系列' (such as 'Mate pad系列', 'Mate pad Air系列', 'Pro系列', 'Air系列') are COLUMN HEADERS ONLY—NEVER put them into a data row's model column! When a tall vertically merged model cell starts right below a green 'xxx系列' header and its centered model name (e.g. 'Mate pad Pro 2024年 12.2寸' or 'Mate pad Pro 23年 13.2寸') is printed lower down in the middle of the box, ALWAYS read downward inside that same merged box and fill that real model name onto the top rows too! "
             "NEVER pull a model name UPWARD from a lower horizontal border box onto orphan rows above the border line! If a row at the very top edge has a blank model cell separated by a dark horizontal border from the model below, leave its model cell empty '' or omit the clipped orphan row rather than assigning the NEXT model's name to it. "
             "SINGLE-LINE MODEL NAME RULE: NEVER put newline characters or literal '\\n' inside model names, network codes, capacities, or prices! If a model name wraps across two lines inside a narrow cell (for example '15 PRO' over 'MAX', or '荣耀Robot' over 'Phone', or 'MATE XT2' over '非凡大师'), ALWAYS join them on ONE line with a single space ('15 PRO MAX', '荣耀Robot Phone', 'MATE XT2 非凡大师'). "
+            "CAPACITY EDITION SUFFIX RULE: When a capacity cell contains a wrapped edition label (for example '12+512' over '先锋版', or '12+512' over '艺术定制版', or '16+512' over '尊享版'), KEEP that edition label inside the capacity column joined with a single space ('12+512 先锋版')—NEVER move it into the model name column or alter the model's merged box! "
             "BRAND & WATERMARK PRECISION: Carefully distinguish English letters vs digits in brand names and network codes (e.g. 'iQOO' with letters OO NOT digits 00, 'OPPO', 'ROG', 'A3108', 'A2639', 'PMK110', 'LAP-AL10'). Completely IGNORE faint diagonal watermarks (such as '靓机汇报价单') overlapping numbers or capacities—never attach stray watermark letters to capacities or prices. "
             "STRICT ANTI-HALLUCINATION RULE FOR CAPACITY & MODEL: Read EVERY SINGLE DIGIT of the capacity column directly from the image pixels (e.g. strictly distinguish '16+512' vs '16+1TB' and '8+256' vs '8+128'—NEVER auto-complete or extrapolate capacities from neighboring rows!). Read EVERY model name strictly from its own row/box—NEVER carry over the previous model name onto a row whose network code ('网络型号'/'具体型号') changed (e.g. do NOT copy 'A70S' onto 'C5560', or '14 PRO MAX' onto 'A2892'). If a cell is genuinely unreadable, output empty string '' instead of guessing! "
             "Do NOT include repeated sub-table header rows (like '型号 | 容量 | 靓机...') inside `rows`; instead represent each sub-block as an item in `sheets` with its exact `headers`. "
@@ -3015,6 +3223,8 @@ def extract_tables_from_image(
     # 若双模型均返回有效结果：先对副模型同步做规范化+合并继承清洗，再逐格交叉核验（分歧留空标黄！）
     dual_verified = False
     dual_conflicts = 0
+    dict_precheck_fixed = 0
+    hydrogen_fixed = 0
     if secondary_parsed is not None:
         sec_norm = normalize_table_grid(secondary_parsed, fallback_name=stem)
         sec_raw = (
@@ -3034,6 +3244,27 @@ def extract_tables_from_image(
         dual_conflicts = _cross_verify_dual_sheets(raw_sheets, sec_raw, used_model, secondary_model_used)
         dual_verified = True
 
+        # 仅当存在未解决分歧格时：1) 先用 0 Token 云端字典预消歧省下 Hydrogen 额度；2) 仍解不了的（双空/内存/价格分歧）自动调用 Hydrogen 旗舰复核！
+        remaining_warns = sum(len(sh.get("warnings") or []) for sh in raw_sheets)
+        if remaining_warns > 0 and dict_precheck_fn is not None:
+            try:
+                dict_precheck_fixed = int(dict_precheck_fn(raw_sheets, quote_title, filename) or 0)
+            except Exception:
+                dict_precheck_fixed = 0
+            remaining_warns = sum(len(sh.get("warnings") or []) for sh in raw_sheets)
+
+        if remaining_warns > 0 and hydrogen_judge and used_model != HYDROGEN_JUDGE_MODEL:
+            hydrogen_fixed = _run_hydrogen_conflict_judge(
+                raw_sheets=raw_sheets,
+                b64_data=b64_data,
+                mime_type=mime_type,
+                headers=headers,
+                api_key=api_key,
+                api_keys=api_keys,
+                deadline=wall_deadline,
+                target_resolution=target_resolution,
+            )
+
     merged_sheet = merge_sheets_into_single_quotation(raw_sheets, quote_title, stem, doc_type=norm_doc_type)
     suggest_split = _should_keep_multi_sheets_separate(raw_sheets, doc_type=norm_doc_type)
     detected_doc_type = "quotation" if any_quote else "general"
@@ -3046,12 +3277,20 @@ def extract_tables_from_image(
     normalized["is_demo"] = False
     normalized["detected_doc_type"] = detected_doc_type
     normalized["suggest_split_sheets"] = suggest_split
+    normalized["hydrogen_fixed_count"] = hydrogen_fixed
+    normalized["dict_precheck_fixed_count"] = dict_precheck_fixed
     mode_tag = "报价单模式" if any_quote else "通用表格模式"
     if dual_verified:
-        if dual_conflicts > 0:
-            normalized["notice"] = f"双模型交叉核验完成（{mode_tag} · 检出 {dual_conflicts} 处分歧已留空标黄）"
+        rem_final_warns = len(merged_sheet.get("warnings") or [])
+        if rem_final_warns > 0:
+            notice_txt = f"双模型交叉核验完成（{mode_tag} · 尚余 {rem_final_warns} 处待核对标黄）"
         else:
-            normalized["notice"] = f"双模型交叉核验 100% 一致通过（{mode_tag}）"
+            notice_txt = f"双模型交叉核验 100% 一致通过（{mode_tag}）"
+        if dict_precheck_fixed > 0:
+            notice_txt += f" · 字典预消歧 {dict_precheck_fixed} 处"
+        if hydrogen_fixed > 0:
+            notice_txt += f" · Hydrogen 旗舰复核修正 {hydrogen_fixed} 处"
+        normalized["notice"] = notice_txt
     elif used_model != primary_model:
         normalized["notice"] = f"主模型高峰限流，已自动切换 {used_model} 完成识别（{mode_tag}）"
     else:

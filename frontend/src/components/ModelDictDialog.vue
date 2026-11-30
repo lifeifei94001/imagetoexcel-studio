@@ -67,7 +67,11 @@
               style="max-width: 260px"
               @input="debouncedLoad"
             />
-            <span class="gem-pill pill-sky num-tabular">共 {{ totalCount }} 条</span>
+            <span class="gem-pill pill-sky num-tabular">
+              <template v-if="selectedBrand || searchQuery.trim()">匹配 {{ items.length }} 条 / 库共 {{ totalCount }} 条</template>
+              <template v-else-if="items.length < totalCount">展示前 {{ items.length }} / 共 {{ totalCount }} 条</template>
+              <template v-else>共 {{ totalCount }} 条</template>
+            </span>
           </div>
           <div style="display: flex; gap: 8px; flex-wrap: wrap">
             <el-button size="small" plain @click="showBulkBox = !showBulkBox">
@@ -288,7 +292,8 @@ function debouncedLoad() {
 async function loadList() {
   loading.value = true;
   try {
-    const res = await fetchModelDict(searchQuery.value, selectedBrand.value);
+    const reqLimit = selectedBrand.value || searchQuery.value.trim() ? 2000 : 500;
+    const res = await fetchModelDict(searchQuery.value, selectedBrand.value, reqLimit);
     items.value = res.items || [];
     brandSummaries.value = res.brands || [];
     totalCount.value = res.total || 0;

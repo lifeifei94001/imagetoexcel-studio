@@ -219,7 +219,7 @@
           title="一次性将本批全部已加载表格的无误机型映射收录进云端字典"
           @click="importAllSheetsToDict"
         >
-          收录全部表 ({{ quotations.length }})
+          {{ importingDict && importProgressText ? importProgressText : `收录全部表 (${quotations.length})` }}
         </el-button>
         <el-button size="small" @click="showPreview = !showPreview">
           {{ showPreview ? "隐藏原图对照" : "显示原图对照" }}
@@ -451,6 +451,7 @@ const showPreview = ref(true);
 const zoom = ref(100);
 const exportingKey = ref<"" | "current_xlsx" | "batch_zip" | "all_in_one_xlsx" | "csv">("");
 const importingDict = ref(false);
+const importProgressText = ref("");
 const dirtyLearnRows = new Set<string>();
 
 watch(
@@ -574,7 +575,52 @@ function detectModelAndCodeCols(headers: string[]): { modelCol: number; codeCol:
   if (codeCol === -1 && modelCol === 0 && normed.length > 1 && normed[1].includes("具体型号")) {
     codeCol = 1;
   }
+  // 兜底：兼容多品牌/单品牌表头直接写品牌名（如「红魔 | 网络型号 | 容量」「联想 | 网络型号 | 容量」）
+  if (modelCol === -1 && codeCol > 0 && normed.length > 0) {
+    const h0 = normed[0];
+    const h0IsOther = ["容量", "内存", "配置", "规格", "充新", "靓机", "小花", "大花", "外爆", "备注"].some((k) =>
+      h0.includes(k)
+    );
+    if (!h0IsOther) {
+      modelCol = 0;
+    }
+  }
   return { modelCol, codeCol };
+}
+
+const SECTION_BRAND_KEYWORDS = [
+  "红魔",
+  "努比亚",
+  "中兴",
+  "联想",
+  "摩托罗拉",
+  "华为",
+  "荣耀",
+  "苹果",
+  "小米",
+  "红米",
+  "OPPO",
+  "VIVO",
+  "iQOO",
+  "一加",
+  "真我",
+  "Realme",
+  "三星",
+  "华硕",
+  "ROG",
+  "魅族",
+];
+
+function extractSectionBrandFromHeader(headerText: string): string {
+  const txt = String(headerText || "").trim();
+  if (!txt) return "";
+  const low = txt.toLowerCase();
+  for (const kw of SECTION_BRAND_KEYWORDS) {
+    if (low.includes(kw.toLowerCase())) {
+      return kw;
+    }
+  }
+  return "";
 }
 
 const activeModelCodeCols = computed(() => {
@@ -675,15 +721,23 @@ function collectCleanPairsFromSheet(sh: ExtractedSheet, brandHint: string): Arra
   const warnRows = new Set((sh.warnings || []).filter((w) => w.col === modelCol || w.col === codeCol).map((w) => w.row));
   const seen = new Set<string>();
   const out: Array<{ model_name: string; network_code: string; brand_hint: string }> = [];
+  // 多品牌合表（如 红魔/努比亚/中兴行货）按顶部表头与区块小表头自动拆分各段归属品牌
+  let currentBrand = extractSectionBrandFromHeader(sh.headers?.[modelCol] || "") || brandHint;
   for (let i = 0; i < (sh.rows || []).length; i++) {
-    if (secSet.has(i) || warnRows.has(i)) continue;
+    if (secSet.has(i)) {
+      const secBrand = extractSectionBrandFromHeader(sh.rows[i]?.[modelCol] || "");
+      if (secBrand) currentBrand = secBrand;
+      continue;
+    }
+    if (warnRows.has(i)) continue;
     const m = String(sh.rows[i][modelCol] || "").trim();
     const c = String(sh.rows[i][codeCol] || "").trim();
     if (!m || !c || m.endsWith("系列") || !/[A-Za-z0-9]/.test(c)) continue;
-    const key = `${m.toLowerCase()}||${c.toLowerCase()}`;
+    const effBrand = currentBrand || brandHint;
+    const key = `${effBrand.toLowerCase()}||${m.toLowerCase()}||${c.toLowerCase()}`;
     if (!seen.has(key)) {
       seen.add(key);
-      out.push({ model_name: m, network_code: c, brand_hint: brandHint });
+      out.push({ model_name: m, network_code: c, brand_hint: effBrand });
     }
   }
   return out;
@@ -717,7 +771,7 @@ async function importAllSheetsToDict() {
   for (const q of props.quotations) {
     const brandHint = (q.quote_title || q.source_filename || "").slice(0, 48);
     for (const pair of collectCleanPairsFromSheet(q.merged_sheet, brandHint)) {
-      const k = `${pair.model_name.toLowerCase()}||${pair.network_code.toLowerCase()}`;
+      const k = `${pair.brand_hint.toLowerCase()}||${pair.model_name.toLowerCase()}||${pair.network_code.toLowerCase()}`;
       if (!seen.has(k)) {
         seen.add(k);
         allPairs.push(pair);
@@ -729,23 +783,42 @@ async function importAllSheetsToDict() {
     return;
   }
   importingDict.value = true;
+  const CHUNK_SIZE = 250;
+  const totalChunks = Math.ceil(allPairs.length / CHUNK_SIZE);
+  let totalCreated = 0;
+  let totalUpdated = 0;
+  let finalTotal = 0;
+  let failedChunks = 0;
   try {
-    let totalCreated = 0;
-    let totalUpdated = 0;
-    let finalTotal = 0;
-    // 分批提交（每批最多 500 条）
-    for (let i = 0; i < allPairs.length; i += 500) {
-      const res = await upsertModelDict({ items: allPairs.slice(i, i + 500), source: "sheet_import" });
-      totalCreated += res.created;
-      totalUpdated += res.updated;
-      finalTotal = res.total;
+    for (let cIdx = 0; cIdx < totalChunks; cIdx++) {
+      importProgressText.value = `收录中 (${cIdx + 1}/${totalChunks})...`;
+      const chunk = allPairs.slice(cIdx * CHUNK_SIZE, (cIdx + 1) * CHUNK_SIZE);
+      try {
+        const res = await upsertModelDict({ items: chunk, source: "sheet_import" });
+        totalCreated += res.created;
+        totalUpdated += res.updated;
+        finalTotal = res.total;
+      } catch {
+        failedChunks++;
+      }
     }
-    emit("dict-updated", finalTotal);
-    ElMessage.success(`全部 ${props.quotations.length} 份表已收录进云端字典：新增 ${totalCreated} 条、更新 ${totalUpdated} 条（共 ${finalTotal} 条）`);
-  } catch (err) {
-    ElMessage.error(extractApiError(err));
+    if (finalTotal > 0) {
+      emit("dict-updated", finalTotal);
+    }
+    if (failedChunks === 0) {
+      ElMessage.success(
+        `全部 ${props.quotations.length} 份表已收录进云端字典：新增 ${totalCreated} 条、更新 ${totalUpdated} 条（共 ${finalTotal} 条）`
+      );
+    } else if (totalCreated > 0 || totalUpdated > 0) {
+      ElMessage.warning(
+        `部分批次网络波动（失败 ${failedChunks}/${totalChunks} 批），已成功写入新增 ${totalCreated} 条、更新 ${totalUpdated} 条，可再次点击补齐`
+      );
+    } else {
+      ElMessage.error("批量收录失败，请检查网络连接后重试");
+    }
   } finally {
     importingDict.value = false;
+    importProgressText.value = "";
   }
 }
 

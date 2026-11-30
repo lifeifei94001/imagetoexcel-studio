@@ -23,6 +23,7 @@ export interface BatchCheckpointSettings {
   mergePerImage: boolean;
   pricesOnly: boolean;
   dualVerify: boolean;
+  hydrogenJudge?: boolean;
   modelTier: "fast" | "accurate";
   forceDemo: boolean;
   customHint: string;

@@ -395,14 +395,15 @@ export async function fetchHistory(): Promise<ConversionRecord[]> {
 
 export async function fetchModelDict(
   query = "",
-  brand = ""
+  brand = "",
+  limit = 500
 ): Promise<{ total: number; brands: ModelDictBrandSummary[]; items: ModelCodeMappingItem[] }> {
-  const params: Record<string, string> = {};
+  const params: Record<string, string | number> = { limit };
   if (query.trim()) params.q = query.trim();
   if (brand.trim()) params.brand = brand.trim();
   const { data } = await http.get<{ total: number; brands: ModelDictBrandSummary[]; items: ModelCodeMappingItem[] }>(
     "/model-dict",
-    { params: Object.keys(params).length > 0 ? params : undefined }
+    { params }
   );
   return data;
 }
@@ -492,6 +493,7 @@ export async function processBatchJobItem(params: {
   pricesOnly?: boolean;
   docType?: DocScenarioType;
   dualVerify?: boolean;
+  hydrogenJudge?: boolean;
   signal?: AbortSignal;
 }): Promise<{
   job_uid: string;
@@ -509,6 +511,7 @@ export async function processBatchJobItem(params: {
   formData.append("prices_only", String(Boolean(params.pricesOnly)));
   formData.append("doc_type", params.docType || "auto");
   formData.append("dual_verify", String(params.dualVerify ?? true));
+  formData.append("hydrogen_judge", String(params.hydrogenJudge ?? true));
   if (params.customHint?.trim()) {
     formData.append("custom_hint", params.customHint.trim());
   }
@@ -529,6 +532,7 @@ export async function extractSlice(params: {
   pricesOnly?: boolean;
   docType?: DocScenarioType;
   dualVerify?: boolean;
+  hydrogenJudge?: boolean;
   signal?: AbortSignal;
 }): Promise<Record<string, unknown>> {
   const formData = new FormData();
@@ -540,6 +544,7 @@ export async function extractSlice(params: {
   formData.append("prices_only", String(Boolean(params.pricesOnly)));
   formData.append("doc_type", params.docType || "auto");
   formData.append("dual_verify", String(params.dualVerify ?? true));
+  formData.append("hydrogen_judge", String(params.hydrogenJudge ?? true));
   if (params.customHint?.trim()) {
     formData.append("custom_hint", params.customHint.trim());
   }

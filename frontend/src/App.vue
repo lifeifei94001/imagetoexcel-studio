@@ -390,6 +390,19 @@
                       inactive-text="单模型"
                     />
                   </div>
+
+                  <div
+                    v-if="dualVerify"
+                    style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px"
+                    title="仅在双模型分歧且云端字典解不了（如机型+入网号双空、内存/容量分歧）时，自动调用免费 Gemini 4 Hydrogen 看图裁决；免费额度用完自动静默跳过"
+                  >
+                    <span style="font-size: 12.5px; font-weight: 600">旗舰复核歧义格：</span>
+                    <el-switch
+                      v-model="hydrogenJudge"
+                      active-text="Hydrogen自动裁决"
+                      inactive-text="关闭"
+                    />
+                  </div>
                 </div>
 
                 <!-- 低频高级选项折叠区 -->
@@ -1073,6 +1086,7 @@ const outputMode = ref<"all_in_one" | "per_image">("per_image");
 const mergePerImage = ref(true);
 const pricesOnly = ref(false);
 const dualVerify = ref(true);
+const hydrogenJudge = ref(true);
 const modelTier = ref<"fast" | "accurate">("fast");
 const forceDemo = ref(false);
 
@@ -1637,6 +1651,7 @@ function buildRecentArchiveFromSnapshot(params: {
       mergePerImage: mergePerImage.value,
       pricesOnly: pricesOnly.value,
       dualVerify: dualVerify.value,
+      hydrogenJudge: hydrogenJudge.value,
       modelTier: modelTier.value,
       forceDemo: forceDemo.value,
       customHint: customHint.value,
@@ -1792,6 +1807,7 @@ async function runBatchIndices(
                 pricesOnly: docType.value === "general" ? false : pricesOnly.value,
                 docType: docType.value,
                 dualVerify: useDual,
+                hydrogenJudge: useDual && hydrogenJudge.value,
                 signal,
               });
               // 双模型匀速节拍：使用 Web Worker 抗后台降频计时器确保每张请求周期 >= 4.5s
@@ -1919,6 +1935,7 @@ async function runBatchIndices(
                   pricesOnly: docType.value === "general" ? false : pricesOnly.value,
                   docType: docType.value,
                   dualVerify: useDualForSlice,
+                  hydrogenJudge: useDualForSlice && hydrogenJudge.value,
                   signal,
                 });
                 completedSlices++;
@@ -2297,6 +2314,7 @@ async function startBatchExtraction() {
         mergePerImage: mergePerImage.value,
         pricesOnly: pricesOnly.value,
         dualVerify: dualVerify.value,
+        hydrogenJudge: hydrogenJudge.value,
         modelTier: modelTier.value,
         forceDemo: forceDemo.value,
         customHint: customHint.value,
@@ -2343,6 +2361,7 @@ async function resumeFromCheckpoint() {
   mergePerImage.value = cp.settings.mergePerImage;
   pricesOnly.value = cp.settings.pricesOnly;
   dualVerify.value = cp.settings.dualVerify;
+  hydrogenJudge.value = cp.settings.hydrogenJudge ?? true;
   modelTier.value = cp.settings.modelTier;
   forceDemo.value = cp.settings.forceDemo;
   customHint.value = cp.settings.customHint;
@@ -2505,7 +2524,11 @@ async function retryFailedItems() {
 }
 
 function formatCurrentRerunParamsSummary(): string {
-  const modelText = dualVerify.value ? "双模型交叉核验" : "单模型";
+  const modelText = dualVerify.value
+    ? hydrogenJudge.value
+      ? "双模型交叉核验 + Hydrogen旗舰复核"
+      : "双模型交叉核验"
+    : "单模型";
   const docText =
     docType.value === "auto" ? "智能自动" : docType.value === "quotation" ? "报价单" : "通用表";
   const noteText =

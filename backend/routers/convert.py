@@ -35,12 +35,14 @@ from services.excel_exporter import (
 )
 from services.model_dict_service import (
     apply_model_dict_to_result,
+    build_lookup_index,
     canonicalize_brand_label,
     clear_all_mappings,
     count_mappings,
     delete_mapping,
     list_brand_summary,
     list_mappings,
+    resolve_sheet_ambiguities_with_dict,
     upsert_mappings,
 )
 from services.ocr_service import (
@@ -812,6 +814,42 @@ def _ocr_error_status_code(err_msg: str) -> int:
     return 503
 
 
+def _make_dict_precheck_fn(session: Session):
+    """构造惰性云端字典预查闭包：仅当双模型实际产生分歧时才查一次库，零浪费、零 AI Token。"""
+
+    def _precheck(raw_sheets: List[Dict[str, Any]], quote_title: str, source_filename: str) -> int:
+        idx = build_lookup_index(session)
+        if idx.get("count", 0) <= 0:
+            return 0
+        total_fixed = 0
+        all_hit_ids: List[int] = []
+        for sh in raw_sheets:
+            cnt, hits, _ = resolve_sheet_ambiguities_with_dict(
+                sh,
+                idx,
+                quote_title=quote_title,
+                source_filename=source_filename,
+            )
+            total_fixed += cnt
+            all_hit_ids.extend(hits)
+        if all_hit_ids:
+            try:
+                hit_counts: Dict[int, int] = {}
+                for mid in all_hit_ids:
+                    hit_counts[mid] = hit_counts.get(mid, 0) + 1
+                for mid, delta in hit_counts.items():
+                    rec = session.get(ModelCodeMapping, mid)
+                    if rec:
+                        rec.hit_count = int(rec.hit_count or 0) + delta
+                        session.add(rec)
+                session.commit()
+            except Exception:
+                pass
+        return total_fixed
+
+    return _precheck
+
+
 @router.post("/extract-slice")
 async def extract_single_slice(
     file: UploadFile = File(...),
@@ -823,8 +861,10 @@ async def extract_single_slice(
     prices_only: bool = Form(False),
     doc_type: str = Form("auto"),
     dual_verify: bool = Form(True),
+    hydrogen_judge: bool = Form(True),
+    session: Session = Depends(get_session),
 ) -> Dict[str, Any]:
-    """长图切片独立识别接口（默认开启双模型并发交叉核验，待全部切片完成后再统一计费与入库）。"""
+    """长图切片独立识别接口（默认双模型并发交叉核验 + 字典预查 + Hydrogen 旗舰复核残余歧义）。"""
     raw_bytes = await file.read()
     fname = _validate_upload_image(file, raw_bytes, slice_index)
     try:
@@ -840,6 +880,8 @@ async def extract_single_slice(
             prices_only=prices_only,
             doc_type=doc_type,
             dual_verify=dual_verify,
+            hydrogen_judge=hydrogen_judge,
+            dict_precheck_fn=_make_dict_precheck_fn(session) if dual_verify else None,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=_ocr_error_status_code(str(exc)), detail=str(exc))
@@ -902,6 +944,7 @@ async def process_batch_item(
     prices_only: bool = Form(False),
     doc_type: str = Form("auto"),
     dual_verify: bool = Form(True),
+    hydrogen_judge: bool = Form(True),
     session: Session = Depends(get_session),
 ) -> Dict[str, Any]:
     job = session.exec(select(BatchJob).where(BatchJob.job_uid == job_uid)).first()
@@ -928,6 +971,8 @@ async def process_batch_item(
             prices_only=prices_only,
             doc_type=doc_type,
             dual_verify=dual_verify,
+            hydrogen_judge=hydrogen_judge,
+            dict_precheck_fn=_make_dict_precheck_fn(session) if dual_verify else None,
         )
     except RuntimeError as exc:
         _record_item_failure_safely(

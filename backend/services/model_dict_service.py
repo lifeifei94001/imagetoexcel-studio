@@ -3,6 +3,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from sqlmodel import Session, desc, select
 
+from database import bulk_insert_models
 from models import ModelCodeMapping, utc_now_str
 from services.ocr_service import (
     _detect_column_roles,
@@ -247,19 +248,17 @@ def list_mappings(
 
     b_filter = (brand or "").strip()
     if b_filter:
-        filter_keys = extract_brands_from_text(b_filter, include_model_signatures=False)
-        filtered_by_brand: List[ModelCodeMapping] = []
-        for r in rows:
-            r_keys = infer_entry_brands(r.brand_hint, r.model_name, r.network_code)
-            if filter_keys:
-                if r_keys & filter_keys:
-                    filtered_by_brand.append(r)
-            elif b_filter == "__untagged__":
-                if not r_keys and not (r.brand_hint or "").strip():
-                    filtered_by_brand.append(r)
-            elif b_filter.lower() in (r.brand_hint or "").lower():
-                filtered_by_brand.append(r)
-        rows = filtered_by_brand
+        # 与 list_brand_summary 使用完全一致的归属标签，确保「品牌标签显示 N 条 === 下方列表显示 N 条」100% 对齐
+        target_label = (
+            "未分类"
+            if b_filter in ("__untagged__", "未分类")
+            else (canonicalize_brand_label(b_filter) or b_filter)
+        )
+        rows = [
+            r
+            for r in rows
+            if (canonicalize_brand_label(r.brand_hint, r.model_name, r.network_code) or "未分类") == target_label
+        ]
 
     q = (query or "").strip().lower()
     if q:
@@ -299,11 +298,12 @@ def upsert_mappings(
     entries: List[Dict[str, Any]],
     default_source: str = "manual",
 ) -> Dict[str, Any]:
-    """批量写入/更新「机型 ↔ 网络型号」映射（按 norm_model + norm_code 去重，并自动归一化标准品牌）。"""
+    """批量写入/更新「机型 ↔ 网络型号」映射（使用多值批量 INSERT 避免 Turso HTTP 逐条往返超时）。"""
     existing_all = list(session.exec(select(ModelCodeMapping)).all())
     by_pair: Dict[Tuple[str, str], ModelCodeMapping] = {
         (r.norm_model, r.norm_code): r for r in existing_all
     }
+    new_by_pair: Dict[Tuple[str, str], Dict[str, Any]] = {}
     now_str = utc_now_str()
     created = 0
     updated = 0
@@ -348,21 +348,30 @@ def upsert_mappings(
                 updated += 1
             else:
                 skipped += 1
+        elif pair_key in new_by_pair:
+            pending = new_by_pair[pair_key]
+            pending["model_name"] = raw_m
+            pending["network_code"] = raw_c
+            if brand:
+                pending["brand_hint"] = brand
+            if src == "manual":
+                pending["source"] = "manual"
+            skipped += 1
         else:
-            rec = ModelCodeMapping(
-                model_name=raw_m,
-                network_code=raw_c,
-                norm_model=nm,
-                norm_code=nc,
-                brand_hint=brand,
-                source=src,
-                hit_count=0,
-                updated_at=now_str,
-            )
-            session.add(rec)
-            by_pair[pair_key] = rec
+            new_by_pair[pair_key] = {
+                "model_name": raw_m,
+                "network_code": raw_c,
+                "norm_model": nm,
+                "norm_code": nc,
+                "brand_hint": brand,
+                "source": src,
+                "hit_count": 0,
+                "updated_at": now_str,
+            }
             created += 1
 
+    if new_by_pair:
+        bulk_insert_models(session, ModelCodeMapping, list(new_by_pair.values()))
     if created > 0 or updated > 0:
         session.commit()
 
@@ -370,7 +379,7 @@ def upsert_mappings(
         "created": created,
         "updated": updated,
         "skipped": skipped,
-        "total": len(by_pair),
+        "total": len(by_pair) + len(new_by_pair),
     }
 
 
