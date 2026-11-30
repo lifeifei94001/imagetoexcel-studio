@@ -2378,6 +2378,7 @@ def merge_quotation_slices(
 
     total_hydrogen_fixed = sum(int(sr.get("hydrogen_fixed_count") or 0) for sr in slice_results)
     total_dict_precheck = sum(int(sr.get("dict_precheck_fixed_count") or 0) for sr in slice_results)
+    hydrogen_statuses = [str(sr.get("hydrogen_status") or "") for sr in slice_results if sr.get("hydrogen_status")]
     notice_str = (
         f"长图已分 {len(slice_results)} 段高清切片提取并去重合并"
         f"（共 {len(merged_sheet.get('rows') or [])} 行 · {'报价单模式' if is_quote_doc else '通用表格模式'}）"
@@ -2386,6 +2387,12 @@ def merge_quotation_slices(
         notice_str += f" · 字典预消歧 {total_dict_precheck} 处"
     if total_hydrogen_fixed > 0:
         notice_str += f" · Hydrogen 旗舰复核修正 {total_hydrogen_fixed} 处"
+    elif "rpd_exhausted" in hydrogen_statuses:
+        notice_str += " · Hydrogen 今日免费额度已用完（残余分歧已标黄）"
+    elif "timeout" in hydrogen_statuses:
+        notice_str += " · Hydrogen 旗舰复核超时（残余分歧已标黄）"
+    elif "error" in hydrogen_statuses:
+        notice_str += " · Hydrogen 旗舰通道暂忙（残余分歧已标黄）"
 
     return {
         "title": quote_title,
@@ -2650,6 +2657,23 @@ def _is_same_family_code_superset(big_raw: str, small_raw: str) -> bool:
     return len(fams) == 1
 
 
+_RAM_ROM_PAIR_RE = re.compile(r"\d{1,2}\s*[+＋]\s*(?:32|64|128|256|512|1024|1t(?:b)?|2t(?:b)?)", re.I)
+
+
+def _is_glued_multi_cap_vs_clean(glued_val: str, clean_val: str) -> bool:
+    """
+    识别副模型误把上下两行容量粘成一串的典型幻觉（如 `典藏版 12+512 素皮版 12+1TB` vs 干净的 `典藏版 12+512`）：
+    仅当一方包含 >=2 组不同的 RAM+ROM 容量对、另一方恰好是 1 组 RAM+ROM 且完整作为前者子串出现时返回 True。
+    """
+    g_pairs = {re.sub(r"\s+", "", m.group(0)).lower() for m in _RAM_ROM_PAIR_RE.finditer(str(glued_val or ""))}
+    c_pairs = {re.sub(r"\s+", "", m.group(0)).lower() for m in _RAM_ROM_PAIR_RE.finditer(str(clean_val or ""))}
+    if len(g_pairs) < 2 or len(c_pairs) != 1:
+        return False
+    g_norm = _norm_cap_compare(glued_val)
+    c_norm = _norm_cap_compare(clean_val)
+    return bool(c_norm and g_norm and c_norm in g_norm and len(g_norm) > len(c_norm))
+
+
 def _cross_verify_dual_sheets(
     primary_sheets: List[Dict[str, Any]],
     secondary_sheets: List[Dict[str, Any]],
@@ -2815,11 +2839,19 @@ def _cross_verify_dual_sheets(
                     else:
                         _flag_conflict(p_cd_col, "网络型号", p_cd, s_cd)
 
-            # 3) 核验「容量」（严格捕获 16+1TB vs 16+512、8+128 vs 8+256，忽略空格与 G/GB/T/TB 写法差异）
+            # 3) 核验「容量」（严格捕获 16+1TB vs 16+512、8+128 vs 8+256；若一方误把两行容量粘连在一起，自动采信另一方干净单容量）
             if p_cap_col is not None and se["roles"].get("cap_col") is not None:
                 s_cap = se["cap"]
                 if (p_cap or s_cap) and _norm_cap_compare(p_cap) != _norm_cap_compare(s_cap):
-                    _flag_conflict(p_cap_col, "容量", p_cap, s_cap)
+                    if _is_glued_multi_cap_vs_clean(s_cap, p_cap):
+                        # 副模型把上下两行容量粘成一串（如 典藏版 12+512 素皮版 12+1TB），采信主模型干净单容量
+                        pass
+                    elif _is_glued_multi_cap_vs_clean(p_cap, s_cap):
+                        # 主模型粘连双容量，自动采纳副模型干净单容量
+                        if p_cap_col < len(p_row):
+                            p_row[p_cap_col] = s_cap
+                    else:
+                        _flag_conflict(p_cap_col, "容量", p_cap, s_cap)
 
             # 4) 核验「价格列」（当列数一致且单格价格出现分歧）
             if len(p_p_cols) == len(se["price_list"]) and len(p_p_cols) >= 2:
@@ -2840,19 +2872,23 @@ def _run_hydrogen_conflict_judge(
     api_key: str,
     api_keys: List[str],
     deadline: float,
-    target_resolution: str = "ultra_high",
-) -> int:
+    target_resolution: str = "high",
+    filename: str = "",
+) -> Tuple[int, str, str]:
     """
     旗舰第三裁决法官（gemini-4-hydrogen）：
-    仅在双 Flash Lite 交叉核验 + 云端字典预查后仍有未解决标黄格（如机型+入网号双空、内存/容量分歧、价格分歧）时触发 1 次轻量复核。
-    - 仅输出极短 JSON `{"fixes": [{"sheet_index", "row", "col", "value"}]}`，3~6 秒即可完成；
-    - 使用独立的 (api_key, gemini-4-hydrogen) 冷却池，免费额度耗尽或限流时自动静默跳过，绝不阻断主流程。
+    仅在双 Flash Lite 交叉核验 + 云端字典预查后仍有未解决标黄格（如机型+入网号双空、内存/容量分歧、价格分歧）时触发 1 次复核。
+    - 默认采用 `high` 清晰度（比 ultra_high 快约 2 倍且清晰可读）与充足超时预算，避免深度思考模型在 16s 被腰斩；
+    - 使用独立的 (api_key, gemini-4-hydrogen) 冷却池，免费额度耗尽或限流时自动优雅跳过并返回明确状态；
+    返回 (fixed_count, status, detail_msg)。
     """
-    if not raw_sheets or not _has_healthy_key_for_model(api_keys, HYDROGEN_JUDGE_MODEL):
-        return 0
+    if not raw_sheets:
+        return 0, "no_conflicts", ""
+    if not _has_healthy_key_for_model(api_keys, HYDROGEN_JUDGE_MODEL):
+        return 0, "rpd_exhausted", "Hydrogen 免费额度冷却中"
     rem_sec = deadline - time.monotonic()
-    if rem_sec < 7.0:
-        return 0
+    if rem_sec < 8.0:
+        return 0, "timeout", f"剩余预算不足({rem_sec:.1f}s)"
 
     unresolved_pos: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
     grouped_rows: Dict[Tuple[int, int], List[Dict[str, Any]]] = {}
@@ -2876,7 +2912,7 @@ def _run_hydrogen_conflict_judge(
                 grouped_rows.setdefault((s_idx, r_i), []).append(w)
 
     if not grouped_rows:
-        return 0
+        return 0, "no_conflicts", ""
 
     # 每段切片最多集中复核前 18 行冲突，保证提示词紧凑、响应快
     selected_row_keys = list(grouped_rows.keys())[:18]
@@ -2916,20 +2952,22 @@ def _run_hydrogen_conflict_judge(
         prompt_blocks.append("\n".join(lines))
 
     judge_instruction = (
-        "You are a flagship third-opinion vision referee verifying specific ambiguous cells in a Chinese quotation/table image. "
-        "Two lightweight models disagreed on the cells marked '???' below. "
-        "Locate EACH exact target row in the image using its intact price numbers and PrevRow/NextRow context, read the TRUE cell values directly from the image pixels, and return ONLY the verified cells in `fixes`.\n"
+        "You are a fast, decisive flagship vision referee verifying specific ambiguous cells in a Chinese quotation/table image. "
+        "Keep reasoning minimal and direct. Two lightweight models disagreed on the cells marked '???' below. "
+        "Locate EACH exact target row in the image using its intact price numbers and PrevRow/NextRow context, read the TRUE cell values directly from the image pixels, and immediately return ONLY the verified cells in `fixes`.\n"
         "STRICT RULES:\n"
         "1. Vertically merged model / network-code boxes apply to EVERY row inside that horizontal border box. If ONE merged network-code box has 2+ stacked codes (e.g. 'ABR-AL60' over 'ABR-AL90'), join them with a single space ('ABR-AL60 ABR-AL90')—NEVER split across rows.\n"
-        "2. Edition labels written INSIDE the capacity cell (e.g. '12+512' over '先锋版' -> '12+512 先锋版', or '12+512 艺术定制版', '16+512 尊享版') MUST stay inside the capacity column (`容量`), NOT moved into the model column.\n"
+        "2. Edition labels written INSIDE the capacity cell (e.g. '12+512' over '先锋版' -> '12+512 先锋版', or '典藏版 12+512', '素皮版 12+1TB') MUST stay inside the capacity column (`容量`), NOT moved into the model column, and NEVER combine two neighboring capacity rows into one cell.\n"
         "3. Join wrapped lines inside a single cell with a single space (no literal '\\n'). Never output section headers like 'MATE系列' / 'A系列' as a model name.\n"
         "4. Ignore faint diagonal watermarks. If a cell is genuinely cut off or unreadable in the image, OMIT it from `fixes` instead of guessing.\n\n"
         + "\n\n".join(prompt_blocks)
     )
 
-    req_timeout = min(16, max(6, int(rem_sec - 1.0)))
+    t0 = time.monotonic()
+    req_timeout = min(42, max(8, int(rem_sec - 1.0)))
+    err_msg = ""
     try:
-        judged, _, _ = _call_single_gemini_model(
+        judged, err_msg, _ = _call_single_gemini_model(
             HYDROGEN_JUDGE_MODEL,
             judge_instruction,
             b64_data,
@@ -2942,14 +2980,28 @@ def _run_hydrogen_conflict_judge(
             api_keys,
             response_schema=CONFLICT_JUDGE_SCHEMA,
         )
-    except Exception:
-        return 0
+    except Exception as exc:
+        err_msg = str(exc)
+        judged = None
+    elapsed = time.monotonic() - t0
 
     if not isinstance(judged, dict):
-        return 0
+        low_err = (err_msg or "").lower()
+        if "rpd" in low_err or "今日额度" in err_msg:
+            status = "rpd_exhausted"
+        elif "超时" in err_msg or "timeout" in low_err or "安全耗时上限" in err_msg:
+            status = "timeout"
+        else:
+            status = "error"
+        print(
+            f"[hydrogen-judge] {filename}: status={status} elapsed={elapsed:.1f}s timeout={req_timeout}s err={err_msg[:160]}",
+            flush=True,
+        )
+        return 0, status, err_msg
+
     fixes = judged.get("fixes")
     if not isinstance(fixes, list):
-        return 0
+        return 0, "no_change", ""
 
     invalid_vals = {"", "空", "未知", "无法识别", "不确定", "n/a", "null", "none", "???"}
     fixed_positions: Dict[int, set] = {}
@@ -2987,7 +3039,62 @@ def _run_hydrogen_conflict_judge(
             if (int(w.get("row", -1)), int(w.get("col", -1))) not in pos_set
         ]
 
-    return fixed_count
+    status = "fixed" if fixed_count > 0 else "no_change"
+    print(
+        f"[hydrogen-judge] {filename}: status={status} fixed={fixed_count}/{len(selected_pos)} elapsed={elapsed:.1f}s",
+        flush=True,
+    )
+    return fixed_count, status, ""
+
+
+def judge_slice_conflicts_with_hydrogen(
+    image_bytes: bytes,
+    filename: str,
+    raw_sheets: List[Dict[str, Any]],
+    content_type: Optional[str] = None,
+    timeout_sec: float = 45.0,
+) -> Dict[str, Any]:
+    """
+    独立 Hydrogen 第三裁决入口（供 `/api/judge-conflicts` 调用）：
+    不与双 Flash Lite 抢夺同一次请求的 38s 预算，独享 45s 专属超时 + `high` 分辨率加速。
+    """
+    api_keys = _get_gemini_api_keys()
+    if not api_keys:
+        rem = sum(len(sh.get("warnings") or []) for sh in (raw_sheets or []))
+        return {
+            "raw_sheets": raw_sheets,
+            "fixed_count": 0,
+            "remaining_warnings": rem,
+            "status": "error",
+            "detail": "未配置 GEMINI_API_KEY",
+        }
+    mime_type = normalize_mime_type(filename, content_type)
+    b64_data = base64.b64encode(image_bytes).decode("ascii")
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_keys[0],
+        "Api-Revision": "2026-05-20",
+    }
+    deadline = time.monotonic() + max(15.0, float(timeout_sec))
+    fixed_count, status, detail = _run_hydrogen_conflict_judge(
+        raw_sheets=raw_sheets,
+        b64_data=b64_data,
+        mime_type=mime_type,
+        headers=headers,
+        api_key=api_keys[0],
+        api_keys=api_keys,
+        deadline=deadline,
+        target_resolution="high",
+        filename=filename,
+    )
+    rem = sum(len(sh.get("warnings") or []) for sh in (raw_sheets or []))
+    return {
+        "raw_sheets": raw_sheets,
+        "fixed_count": fixed_count,
+        "remaining_warnings": rem,
+        "status": status,
+        "detail": detail,
+    }
 
 
 def extract_tables_from_image(
@@ -3108,8 +3215,8 @@ def extract_tables_from_image(
     secondary_model_used = ""
     last_error = ""
 
-    # 严格控制单次请求墙钟预算在 38 秒内（远低于 Vercel 60s 硬超时，彻底杜绝 Cloudflare 520 断连）
-    wall_deadline = time.monotonic() + 38.0
+    # 严格控制单次请求墙钟预算（单图内联开启 Hydrogen 复核时放宽至 52s 以免截断深度思考；普通切片保持 38s）
+    wall_deadline = time.monotonic() + (52.0 if (dual_verify and hydrogen_judge) else 38.0)
 
     # 双模型并发交叉核验（3.5-flash-lite ∥ 3.1-flash-lite，并发耗时约等于单模型，几乎不增等待时间）
     if dual_verify and mode == "excel":
@@ -3225,6 +3332,8 @@ def extract_tables_from_image(
     dual_conflicts = 0
     dict_precheck_fixed = 0
     hydrogen_fixed = 0
+    hydrogen_status = ""
+    hydrogen_detail = ""
     if secondary_parsed is not None:
         sec_norm = normalize_table_grid(secondary_parsed, fallback_name=stem)
         sec_raw = (
@@ -3244,7 +3353,7 @@ def extract_tables_from_image(
         dual_conflicts = _cross_verify_dual_sheets(raw_sheets, sec_raw, used_model, secondary_model_used)
         dual_verified = True
 
-        # 仅当存在未解决分歧格时：1) 先用 0 Token 云端字典预消歧省下 Hydrogen 额度；2) 仍解不了的（双空/内存/价格分歧）自动调用 Hydrogen 旗舰复核！
+        # 仅当存在未解决分歧格时：1) 先用 0 Token 云端字典预消歧省下 Hydrogen 额度；2) 若开启内联 Hydrogen 则使用 high 分辨率+充足预算复核
         remaining_warns = sum(len(sh.get("warnings") or []) for sh in raw_sheets)
         if remaining_warns > 0 and dict_precheck_fn is not None:
             try:
@@ -3254,7 +3363,7 @@ def extract_tables_from_image(
             remaining_warns = sum(len(sh.get("warnings") or []) for sh in raw_sheets)
 
         if remaining_warns > 0 and hydrogen_judge and used_model != HYDROGEN_JUDGE_MODEL:
-            hydrogen_fixed = _run_hydrogen_conflict_judge(
+            hydrogen_fixed, hydrogen_status, hydrogen_detail = _run_hydrogen_conflict_judge(
                 raw_sheets=raw_sheets,
                 b64_data=b64_data,
                 mime_type=mime_type,
@@ -3262,7 +3371,8 @@ def extract_tables_from_image(
                 api_key=api_key,
                 api_keys=api_keys,
                 deadline=wall_deadline,
-                target_resolution=target_resolution,
+                target_resolution="high",
+                filename=filename,
             )
 
     merged_sheet = merge_sheets_into_single_quotation(raw_sheets, quote_title, stem, doc_type=norm_doc_type)
@@ -3278,6 +3388,8 @@ def extract_tables_from_image(
     normalized["detected_doc_type"] = detected_doc_type
     normalized["suggest_split_sheets"] = suggest_split
     normalized["hydrogen_fixed_count"] = hydrogen_fixed
+    normalized["hydrogen_status"] = hydrogen_status
+    normalized["hydrogen_detail"] = hydrogen_detail
     normalized["dict_precheck_fixed_count"] = dict_precheck_fixed
     mode_tag = "报价单模式" if any_quote else "通用表格模式"
     if dual_verified:
@@ -3290,6 +3402,12 @@ def extract_tables_from_image(
             notice_txt += f" · 字典预消歧 {dict_precheck_fixed} 处"
         if hydrogen_fixed > 0:
             notice_txt += f" · Hydrogen 旗舰复核修正 {hydrogen_fixed} 处"
+        elif hydrogen_status == "rpd_exhausted":
+            notice_txt += " · Hydrogen 今日免费额度已用完（残余分歧已标黄）"
+        elif hydrogen_status == "timeout":
+            notice_txt += " · Hydrogen 旗舰复核超时（残余分歧已标黄）"
+        elif hydrogen_status == "error":
+            notice_txt += " · Hydrogen 旗舰通道暂忙（残余分歧已标黄）"
         normalized["notice"] = notice_txt
     elif used_model != primary_model:
         normalized["notice"] = f"主模型高峰限流，已自动切换 {used_model} 完成识别（{mode_tag}）"

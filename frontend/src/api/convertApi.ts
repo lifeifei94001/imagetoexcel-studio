@@ -555,6 +555,32 @@ export async function extractSlice(params: {
   return data;
 }
 
+export async function judgeSliceConflicts(params: {
+  file: File;
+  rawSheets: unknown[];
+  quoteTitle?: string;
+  signal?: AbortSignal;
+}): Promise<{
+  raw_sheets: unknown[];
+  fixed_count: number;
+  remaining_warnings: number;
+  status: string;
+  detail: string;
+}> {
+  const formData = new FormData();
+  formData.append("file", params.file);
+  formData.append("raw_sheets_json", JSON.stringify(params.rawSheets || []));
+  if (params.quoteTitle) {
+    formData.append("quote_title", params.quoteTitle);
+  }
+  const { data } = await http.post("/judge-conflicts", formData, {
+    headers: { "Content-Type": "multipart/form-data" },
+    timeout: 60000,
+    signal: params.signal,
+  });
+  return data;
+}
+
 export async function commitSlicedQuotation(params: {
   jobUid: string;
   itemIndex: number;

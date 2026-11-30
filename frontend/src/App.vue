@@ -1046,6 +1046,7 @@ import {
   getClientSessionId,
   isNetworkOfflineError,
   isRequestCanceledError,
+  judgeSliceConflicts,
   loadJobIntoEditor,
   loginWithPassword,
   processBatchJobItem,
@@ -1935,9 +1936,41 @@ async function runBatchIndices(
                   pricesOnly: docType.value === "general" ? false : pricesOnly.value,
                   docType: docType.value,
                   dualVerify: useDualForSlice,
-                  hydrogenJudge: useDualForSlice && hydrogenJudge.value,
+                  // 多段切片改为紧随其后的独立 /api/judge-conflicts 调用，让 Hydrogen 独享 45s 超时预算不与 Flash Lite 抢时间
+                  hydrogenJudge: false,
                   signal,
                 });
+                const rawSheetsArr = Array.isArray(res.raw_sheets)
+                  ? (res.raw_sheets as Array<{ warnings?: unknown[] }>)
+                  : [];
+                const unresolvedCnt = rawSheetsArr.reduce(
+                  (acc, sh) => acc + (Array.isArray(sh?.warnings) ? sh.warnings.length : 0),
+                  0
+                );
+                if (useDualForSlice && hydrogenJudge.value && unresolvedCnt > 0 && !signal.aborted) {
+                  setItemProgressMsg(
+                    `第 ${sIdx + 1}/${slices.length} 段检出 ${unresolvedCnt} 处分歧，正在调用 Hydrogen 旗舰看图复核...`
+                  );
+                  try {
+                    const judged = await judgeSliceConflicts({
+                      file: slices[sIdx],
+                      rawSheets: rawSheetsArr,
+                      quoteTitle: String(res.quote_title || qItem.file.name || ""),
+                      signal,
+                    });
+                    if (Array.isArray(judged.raw_sheets)) {
+                      res.raw_sheets = judged.raw_sheets;
+                    }
+                    res.hydrogen_fixed_count = judged.fixed_count || 0;
+                    res.hydrogen_status = judged.status || "";
+                    res.hydrogen_detail = judged.detail || "";
+                  } catch (jErr) {
+                    if (isRequestCanceledError(jErr) || signal.aborted || stopRequested.value) {
+                      throw new TaskAbortedError();
+                    }
+                    res.hydrogen_status = "error";
+                  }
+                }
                 completedSlices++;
                 setItemProgressMsg(
                   `${seamTag}分 ${slices.length} 段${anchorTag}，${dualVerify.value ? "匀速核验" : "提取进度"} (${completedSlices}/${slices.length})...`

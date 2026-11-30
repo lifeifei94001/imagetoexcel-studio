@@ -50,6 +50,7 @@ from services.ocr_service import (
     get_active_model,
     get_gemini_key_count,
     has_gemini_key,
+    judge_slice_conflicts_with_hydrogen,
     merge_quotation_slices,
 )
 
@@ -886,6 +887,35 @@ async def extract_single_slice(
     except RuntimeError as exc:
         raise HTTPException(status_code=_ocr_error_status_code(str(exc)), detail=str(exc))
     return result
+
+
+@router.post("/judge-conflicts")
+async def judge_slice_conflicts(
+    file: UploadFile = File(...),
+    raw_sheets_json: str = Form(...),
+    quote_title: str = Form(""),
+) -> Dict[str, Any]:
+    """
+    独立 Hydrogen 第三裁决接口（独享 45s 超时预算 + high 分辨率加速）：
+    仅在前端收到带残余标黄分歧的切片时按需调用，不与双 Flash Lite 挤占同一次请求时间，
+    任何超时或额度耗尽均平稳返回状态字段，绝不中断主流程。
+    """
+    raw_bytes = await file.read()
+    fname = _validate_upload_image(file, raw_bytes, 0)
+    try:
+        raw_sheets = json.loads(raw_sheets_json)
+        if not isinstance(raw_sheets, list):
+            raise ValueError("raw_sheets_json 必须为列表")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"无效的切片表格数据：{exc}")
+
+    return judge_slice_conflicts_with_hydrogen(
+        image_bytes=raw_bytes,
+        filename=quote_title or fname,
+        raw_sheets=raw_sheets,
+        content_type=file.content_type,
+        timeout_sec=45.0,
+    )
 
 
 @router.post("/jobs/{job_uid}/commit-quotation")
