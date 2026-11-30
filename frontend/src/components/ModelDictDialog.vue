@@ -79,6 +79,16 @@
             </el-button>
             <el-button size="small" :loading="loading" @click="loadList">刷新</el-button>
             <el-button
+              v-if="selectedBrand && selectedBrandCount > 0"
+              size="small"
+              type="danger"
+              plain
+              :loading="batchBusy"
+              @click="handleDeleteCurrentBrand"
+            >
+              删除「{{ selectedBrandDisplay }}」全部 ({{ selectedBrandCount }} 条)
+            </el-button>
+            <el-button
               size="small"
               type="danger"
               plain
@@ -158,15 +168,66 @@
         </div>
       </div>
 
+      <!-- 勾选批量操作条（支持批量改所属品牌 + 批量删除选中） -->
+      <div
+        v-if="selectedIds.length > 0"
+        class="glass"
+        style="
+          padding: 8px 12px;
+          border-radius: var(--glass-radius-sm);
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          flex-wrap: wrap;
+        "
+      >
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+          <span class="gem-pill pill-violet num-tabular">已勾选 {{ selectedIds.length }} 条</span>
+          <el-select
+            v-model="batchTargetBrand"
+            size="small"
+            filterable
+            allow-create
+            clearable
+            default-first-option
+            placeholder="选择新品牌..."
+            style="width: 135px"
+          >
+            <el-option v-for="b in COMMON_BRANDS" :key="b" :label="b" :value="b" />
+          </el-select>
+          <el-button
+            size="small"
+            type="primary"
+            plain
+            :loading="batchBusy"
+            :disabled="!batchTargetBrand.trim()"
+            @click="handleBatchUpdateBrand"
+          >
+            一键改品牌
+          </el-button>
+        </div>
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+          <el-button size="small" type="danger" plain :loading="batchBusy" @click="handleBatchDeleteSelected">
+            批量删除选中 ({{ selectedIds.length }})
+          </el-button>
+          <el-button size="small" text @click="clearSelection">取消勾选</el-button>
+        </div>
+      </div>
+
       <!-- 字典列表 -->
       <el-table
+        ref="tableRef"
         v-loading="loading"
         :data="items"
+        row-key="id"
         stripe
         max-height="360"
         style="width: 100%"
         empty-text="暂无机型字典词条。你可在工作台修改黄格自动记住，或点上方「从 Excel 批量粘贴导入」快速建库。"
+        @selection-change="handleSelectionChange"
       >
+        <el-table-column type="selection" width="44" align="center" />
         <el-table-column prop="model_name" label="机型名称" min-width="170" show-overflow-tooltip />
         <el-table-column prop="network_code" label="网络型号（整格）" min-width="180" show-overflow-tooltip />
         <el-table-column label="所属品牌" width="115" show-overflow-tooltip>
@@ -203,10 +264,14 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
+import type { TableInstance } from "element-plus";
 import {
+  batchDeleteModelDict,
+  batchUpdateModelDictBrand,
   clearModelDict,
+  deleteModelDictByBrand,
   deleteModelDictItem,
   extractApiError,
   fetchModelDict,
@@ -247,11 +312,25 @@ const emit = defineEmits<{
 
 const loading = ref(false);
 const saving = ref(false);
+const batchBusy = ref(false);
+const tableRef = ref<TableInstance | null>(null);
 const items = ref<ModelCodeMappingItem[]>([]);
 const brandSummaries = ref<ModelDictBrandSummary[]>([]);
 const totalCount = ref(0);
 const searchQuery = ref("");
 const selectedBrand = ref("");
+const selectedIds = ref<number[]>([]);
+const batchTargetBrand = ref("");
+
+const selectedBrandDisplay = computed(() =>
+  selectedBrand.value === "__untagged__" ? "未分类" : selectedBrand.value
+);
+
+const selectedBrandCount = computed(() => {
+  if (!selectedBrand.value) return 0;
+  const hit = brandSummaries.value.find((b) => b.brand === selectedBrandDisplay.value);
+  return hit ? hit.count : 0;
+});
 
 const newModelName = ref("");
 const newNetworkCode = ref("");
@@ -279,7 +358,94 @@ function formatSource(src: string): string {
 
 function selectBrandFilter(brandKey: string) {
   selectedBrand.value = brandKey;
+  clearSelection();
   loadList();
+}
+
+function handleSelectionChange(rows: ModelCodeMappingItem[]) {
+  selectedIds.value = rows.map((r) => r.id).filter((id) => typeof id === "number");
+}
+
+function clearSelection() {
+  selectedIds.value = [];
+  tableRef.value?.clearSelection();
+}
+
+async function handleDeleteCurrentBrand() {
+  if (!selectedBrand.value || selectedBrandCount.value <= 0 || batchBusy.value) return;
+  const label = selectedBrandDisplay.value;
+  const cnt = selectedBrandCount.value;
+  try {
+    await ElMessageBox.confirm(
+      `确认彻底删除品牌「${label}」下的全部 ${cnt} 条字典词条？此操作不影响其他品牌，删除后不可恢复。`,
+      `按品牌批量删除：${label}`,
+      {
+        confirmButtonText: `确认删除 ${cnt} 条`,
+        cancelButtonText: "取消",
+        type: "warning",
+      }
+    );
+  } catch {
+    return;
+  }
+  batchBusy.value = true;
+  try {
+    const res = await deleteModelDictByBrand(selectedBrand.value);
+    selectedBrand.value = "";
+    clearSelection();
+    totalCount.value = res.total;
+    emit("count-changed", res.total);
+    ElMessage.success(`已删除「${label}」共 ${res.deleted} 条词条（库内剩余 ${res.total} 条）`);
+    await loadList();
+  } catch (err) {
+    ElMessage.error(extractApiError(err));
+  } finally {
+    batchBusy.value = false;
+  }
+}
+
+async function handleBatchDeleteSelected() {
+  if (selectedIds.value.length === 0 || batchBusy.value) return;
+  const cnt = selectedIds.value.length;
+  try {
+    await ElMessageBox.confirm(`确认删除已勾选的 ${cnt} 条词条？（不可恢复）`, "批量删除词条", {
+      confirmButtonText: `确认删除 ${cnt} 条`,
+      cancelButtonText: "取消",
+      type: "warning",
+    });
+  } catch {
+    return;
+  }
+  batchBusy.value = true;
+  try {
+    const res = await batchDeleteModelDict([...selectedIds.value]);
+    clearSelection();
+    totalCount.value = res.total;
+    emit("count-changed", res.total);
+    ElMessage.success(`已批量删除 ${res.deleted} 条词条（库内剩余 ${res.total} 条）`);
+    await loadList();
+  } catch (err) {
+    ElMessage.error(extractApiError(err));
+  } finally {
+    batchBusy.value = false;
+  }
+}
+
+async function handleBatchUpdateBrand() {
+  const target = batchTargetBrand.value.trim();
+  if (selectedIds.value.length === 0 || !target || batchBusy.value) return;
+  batchBusy.value = true;
+  try {
+    const res = await batchUpdateModelDictBrand([...selectedIds.value], target);
+    clearSelection();
+    batchTargetBrand.value = "";
+    ElMessage.success(`已将 ${res.updated} 条词条改归属到「${res.brand || target}」`);
+    await loadList();
+  } catch (err) {
+    ElMessage.error(extractApiError(err));
+  } finally {
+    batchBusy.value = false;
+  }
 }
 
 function debouncedLoad() {

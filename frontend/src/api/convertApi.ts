@@ -429,6 +429,26 @@ export async function clearModelDict(): Promise<{ cleared: boolean; deleted: num
   return data;
 }
 
+export async function deleteModelDictByBrand(
+  brand: string
+): Promise<{ deleted: number; brand: string; total: number }> {
+  const { data } = await http.post("/model-dict/delete-by-brand", { brand });
+  return data;
+}
+
+export async function batchDeleteModelDict(ids: number[]): Promise<{ deleted: number; total: number }> {
+  const { data } = await http.post("/model-dict/batch-delete", { ids });
+  return data;
+}
+
+export async function batchUpdateModelDictBrand(
+  ids: number[],
+  brand: string
+): Promise<{ updated: number; brand: string; total: number }> {
+  const { data } = await http.post("/model-dict/batch-update-brand", { ids, brand });
+  return data;
+}
+
 export async function deleteHistoryRecord(id: number): Promise<void> {
   await http.delete(`/history/${id}`);
 }

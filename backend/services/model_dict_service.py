@@ -1,6 +1,7 @@
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from sqlalchemy import delete as sa_delete, update as sa_update
 from sqlmodel import Session, desc, select
 
 from database import bulk_insert_models
@@ -393,13 +394,80 @@ def delete_mapping(session: Session, mapping_id: int) -> bool:
 
 
 def clear_all_mappings(session: Session) -> int:
-    rows = list(session.exec(select(ModelCodeMapping)).all())
-    cnt = len(rows)
-    for r in rows:
-        session.delete(r)
+    cnt = count_mappings(session)
     if cnt > 0:
+        session.exec(sa_delete(ModelCodeMapping))
         session.commit()
     return cnt
+
+
+def delete_mappings_by_brand(session: Session, brand: str) -> int:
+    """按精确标准品牌归属标签批量删除词条（与顶部品牌计数 100% 对齐，单 SQL 分块秒删）。"""
+    b_filter = (brand or "").strip()
+    if not b_filter:
+        return 0
+    target_label = (
+        "未分类"
+        if b_filter in ("__untagged__", "未分类")
+        else (canonicalize_brand_label(b_filter) or b_filter)
+    )
+    rows = list(session.exec(select(ModelCodeMapping)).all())
+    target_ids = [
+        int(r.id)
+        for r in rows
+        if r.id is not None
+        and (canonicalize_brand_label(r.brand_hint, r.model_name, r.network_code) or "未分类") == target_label
+    ]
+    if not target_ids:
+        return 0
+    for i in range(0, len(target_ids), 200):
+        chunk = target_ids[i : i + 200]
+        session.exec(sa_delete(ModelCodeMapping).where(ModelCodeMapping.id.in_(chunk)))
+    session.commit()
+    return len(target_ids)
+
+
+def delete_mappings_by_ids(session: Session, ids: List[int]) -> int:
+    """按勾选 ID 列表批量删除词条（单 SQL 分块极速执行）。"""
+    clean_ids = sorted({int(x) for x in (ids or []) if isinstance(x, int) and x > 0})
+    if not clean_ids:
+        return 0
+    existing_ids = list(
+        session.exec(select(ModelCodeMapping.id).where(ModelCodeMapping.id.in_(clean_ids))).all()
+    )
+    valid_ids = [int(x) for x in existing_ids if x is not None]
+    if not valid_ids:
+        return 0
+    for i in range(0, len(valid_ids), 200):
+        chunk = valid_ids[i : i + 200]
+        session.exec(sa_delete(ModelCodeMapping).where(ModelCodeMapping.id.in_(chunk)))
+    session.commit()
+    return len(valid_ids)
+
+
+def update_mappings_brand(session: Session, ids: List[int], new_brand: str) -> Tuple[int, str]:
+    """按勾选 ID 列表批量修改所属标准品牌（如把混入红魔的 Z60/Z70/Z80 一键改归属为「努比亚」）。"""
+    clean_ids = sorted({int(x) for x in (ids or []) if isinstance(x, int) and x > 0})
+    if not clean_ids:
+        return 0, ""
+    raw_b = re.sub(r"\s+", " ", str(new_brand or "")).strip()
+    norm_brand = canonicalize_brand_label(raw_b) if raw_b else ""
+    existing_ids = list(
+        session.exec(select(ModelCodeMapping.id).where(ModelCodeMapping.id.in_(clean_ids))).all()
+    )
+    valid_ids = [int(x) for x in existing_ids if x is not None]
+    if not valid_ids:
+        return 0, norm_brand
+    now_str = utc_now_str()
+    for i in range(0, len(valid_ids), 200):
+        chunk = valid_ids[i : i + 200]
+        session.exec(
+            sa_update(ModelCodeMapping)
+            .where(ModelCodeMapping.id.in_(chunk))
+            .values(brand_hint=norm_brand, updated_at=now_str)
+        )
+    session.commit()
+    return len(valid_ids), norm_brand
 
 
 def build_lookup_index(session: Session) -> Dict[str, Any]:

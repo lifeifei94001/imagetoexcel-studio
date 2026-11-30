@@ -40,9 +40,12 @@ from services.model_dict_service import (
     clear_all_mappings,
     count_mappings,
     delete_mapping,
+    delete_mappings_by_brand,
+    delete_mappings_by_ids,
     list_brand_summary,
     list_mappings,
     resolve_sheet_ambiguities_with_dict,
+    update_mappings_brand,
     upsert_mappings,
 )
 from services.ocr_service import (
@@ -419,6 +422,59 @@ def upsert_model_dict(
         entries=[it.model_dump() for it in req.items],
         default_source=req.source or "manual",
     )
+
+
+class ModelDictDeleteBrandRequest(BaseModel):
+    brand: str
+
+
+class ModelDictBatchIdsRequest(BaseModel):
+    ids: List[int] = []
+
+
+class ModelDictBatchUpdateBrandRequest(BaseModel):
+    ids: List[int] = []
+    brand: str = ""
+
+
+@router.post("/model-dict/delete-by-brand")
+def remove_model_dict_by_brand(
+    req: ModelDictDeleteBrandRequest,
+    session: Session = Depends(get_session),
+) -> Dict[str, Any]:
+    """按精确归属品牌一键批量删除该品牌全部词条（支持含斜杠的品牌名如 摩托罗拉/联想）。"""
+    if not (req.brand or "").strip():
+        raise HTTPException(status_code=400, detail="请指定要删除的品牌名称")
+    deleted = delete_mappings_by_brand(session, req.brand)
+    return {"deleted": deleted, "brand": req.brand, "total": count_mappings(session)}
+
+
+@router.post("/model-dict/batch-delete")
+def batch_remove_model_dict_items(
+    req: ModelDictBatchIdsRequest,
+    session: Session = Depends(get_session),
+) -> Dict[str, Any]:
+    """按勾选 ID 批量删除字典词条。"""
+    if not req.ids:
+        return {"deleted": 0, "total": count_mappings(session)}
+    if len(req.ids) > 2000:
+        raise HTTPException(status_code=400, detail="单次最多批量删除 2000 条词条")
+    deleted = delete_mappings_by_ids(session, req.ids)
+    return {"deleted": deleted, "total": count_mappings(session)}
+
+
+@router.post("/model-dict/batch-update-brand")
+def batch_update_model_dict_brand(
+    req: ModelDictBatchUpdateBrandRequest,
+    session: Session = Depends(get_session),
+) -> Dict[str, Any]:
+    """按勾选 ID 批量修改词条所属品牌。"""
+    if not req.ids:
+        return {"updated": 0, "brand": "", "total": count_mappings(session)}
+    if len(req.ids) > 2000:
+        raise HTTPException(status_code=400, detail="单次最多批量修改 2000 条词条")
+    updated, norm_brand = update_mappings_brand(session, req.ids, req.brand)
+    return {"updated": updated, "brand": norm_brand, "total": count_mappings(session)}
 
 
 @router.delete("/model-dict/{mapping_id}")
