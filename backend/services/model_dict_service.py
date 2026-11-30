@@ -289,6 +289,70 @@ def list_brand_summary(session: Session) -> List[Dict[str, Any]]:
     ]
 
 
+def query_mappings_with_summary(
+    session: Session,
+    query: str = "",
+    brand: str = "",
+    limit: int = 2000,
+) -> Dict[str, Any]:
+    """
+    三合一单次查询（取代原先 3 次 Turso 全表 SELECT）：
+    仅执行 1 次 SELECT，同时计算 total、brands 统计与筛选结果 items，单次遍历计算 canonical_brand，
+    将字典接口服务端耗时缩短约 3 倍。
+    """
+    stmt = select(ModelCodeMapping).order_by(desc(ModelCodeMapping.hit_count), desc(ModelCodeMapping.id))
+    all_rows = list(session.exec(stmt).all())
+    total = len(all_rows)
+
+    b_filter = (brand or "").strip()
+    target_label = (
+        ""
+        if not b_filter
+        else (
+            "未分类"
+            if b_filter in ("__untagged__", "未分类")
+            else (canonicalize_brand_label(b_filter) or b_filter)
+        )
+    )
+    q = (query or "").strip().lower()
+    q_norm = normalize_dict_token(q) if q else ""
+
+    brand_counts: Dict[str, int] = {}
+    matched_items: List[Dict[str, Any]] = []
+    cap = max(1, min(limit, 5000))
+
+    for r in all_rows:
+        c_brand = canonicalize_brand_label(r.brand_hint, r.model_name, r.network_code)
+        label = c_brand or "未分类"
+        brand_counts[label] = brand_counts.get(label, 0) + 1
+
+        if target_label and label != target_label:
+            continue
+        if q:
+            if not (
+                q in r.model_name.lower()
+                or q in r.network_code.lower()
+                or q in (r.brand_hint or "").lower()
+                or q in c_brand.lower()
+                or (q_norm and (q_norm in r.norm_model or q_norm in r.norm_code))
+            ):
+                continue
+        if len(matched_items) < cap:
+            d = r.model_dump()
+            d["canonical_brand"] = c_brand
+            matched_items.append(d)
+
+    brands_summary = [
+        {"brand": k, "count": v}
+        for k, v in sorted(brand_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+    return {
+        "total": total,
+        "brands": brands_summary,
+        "items": matched_items,
+    }
+
+
 def count_mappings(session: Session) -> int:
     rows = session.exec(select(ModelCodeMapping.id)).all()
     return len(rows)

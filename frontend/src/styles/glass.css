@@ -267,6 +267,18 @@ html.editorial {
   --el-mask-color: rgba(8, 11, 24, 0.52);
 }
 
+/* 修复 v-loading 遮罩：避免浅色主题下继承弹窗深黑蒙版导致表格变灰黑 */
+.el-loading-mask {
+  background-color: rgba(255, 255, 255, 0.72) !important;
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  border-radius: var(--glass-radius-sm);
+}
+
+html[data-glass-theme="nebula"] .el-loading-mask {
+  background-color: rgba(15, 23, 42, 0.58) !important;
+}
+
 /* 容器层统一模糊（只一层，不嵌套） */
 .el-card,
 .el-dialog,

@@ -44,6 +44,7 @@ from services.model_dict_service import (
     delete_mappings_by_ids,
     list_brand_summary,
     list_mappings,
+    query_mappings_with_summary,
     resolve_sheet_ambiguities_with_dict,
     update_mappings_brand,
     upsert_mappings,
@@ -388,23 +389,11 @@ class ModelDictUpsertRequest(BaseModel):
 def get_model_dict(
     q: str = Query(default=""),
     brand: str = Query(default=""),
-    limit: int = Query(default=500, ge=1, le=2000),
+    limit: int = Query(default=2000, ge=1, le=5000),
     session: Session = Depends(get_session),
 ) -> Dict[str, Any]:
-    """查询云端「机型 ↔ 网络型号」记忆库（支持关键字模糊搜索与按标准品牌筛选）。"""
-    rows = list_mappings(session, query=q, brand=brand, limit=limit)
-    total = count_mappings(session)
-    return {
-        "total": total,
-        "brands": list_brand_summary(session),
-        "items": [
-            {
-                **r.model_dump(),
-                "canonical_brand": canonicalize_brand_label(r.brand_hint, r.model_name, r.network_code),
-            }
-            for r in rows
-        ],
-    }
+    """查询云端「机型 ↔ 网络型号」记忆库（单次查询合并返回总数、品牌统计与筛选明细，大幅降低 Turso 延迟）。"""
+    return query_mappings_with_summary(session, query=q, brand=brand, limit=limit)
 
 
 @router.post("/model-dict/upsert")

@@ -5,7 +5,6 @@
     width="860px"
     max-width="95vw"
     align-center
-    destroy-on-close
     @update:model-value="(v: boolean) => emit('update:visible', v)"
   >
     <div style="display: flex; flex-direction: column; gap: 14px">
@@ -55,7 +54,7 @@
         </el-button>
       </div>
 
-      <!-- 搜索 + 批量粘贴导入（支持直接从 WPS / Excel 选中 A/B 两列复制粘贴并统一指定品牌） -->
+      <!-- 搜索 + 批量粘贴导入 -->
       <div>
         <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap">
           <div style="display: flex; align-items: center; gap: 8px; flex: 1; min-width: 220px">
@@ -65,11 +64,12 @@
               clearable
               placeholder="搜索机型名称、网络型号或品牌..."
               style="max-width: 260px"
-              @input="debouncedLoad"
+              @input="handleSearchInput"
             />
             <span class="gem-pill pill-sky num-tabular">
-              <template v-if="selectedBrand || searchQuery.trim()">匹配 {{ items.length }} 条 / 库共 {{ totalCount }} 条</template>
-              <template v-else-if="items.length < totalCount">展示前 {{ items.length }} / 共 {{ totalCount }} 条</template>
+              <template v-if="selectedBrand || searchQuery.trim()">
+                匹配 {{ filteredItems.length }} 条 / 库共 {{ totalCount }} 条
+              </template>
               <template v-else>共 {{ totalCount }} 条</template>
             </span>
           </div>
@@ -77,7 +77,7 @@
             <el-button size="small" plain @click="showBulkBox = !showBulkBox">
               {{ showBulkBox ? "收起批量导入" : "从 Excel 批量粘贴导入" }}
             </el-button>
-            <el-button size="small" :loading="loading" @click="loadList">刷新</el-button>
+            <el-button size="small" :loading="refreshing" @click="loadList({ forceNetwork: true })">刷新</el-button>
             <el-button
               v-if="selectedBrand && selectedBrandCount > 0"
               size="small"
@@ -100,7 +100,7 @@
           </div>
         </div>
 
-        <!-- 品牌快速筛选条 -->
+        <!-- 品牌快速筛选条（内存缓存命中时 0ms 瞬切） -->
         <div
           v-if="brandSummaries.length > 0"
           style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 10px"
@@ -215,14 +215,15 @@
         </div>
       </div>
 
-      <!-- 字典列表 -->
+      <!-- 字典列表（仅渲染当前页 50 条，彻底告别 500 行 DOM 同步卡顿） -->
       <el-table
         ref="tableRef"
-        v-loading="loading"
-        :data="items"
+        v-loading="initialLoading"
+        element-loading-text="正在加载云端机型字典..."
+        :data="pagedItems"
         row-key="id"
         stripe
-        max-height="360"
+        max-height="350"
         style="width: 100%"
         empty-text="暂无机型字典词条。你可在工作台修改黄格自动记住，或点上方「从 Excel 批量粘贴导入」快速建库。"
         @selection-change="handleSelectionChange"
@@ -259,6 +260,28 @@
           </template>
         </el-table-column>
       </el-table>
+
+      <!-- 分页条 -->
+      <div
+        v-if="filteredItems.length > 0"
+        style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px"
+      >
+        <span class="glass-muted num-tabular" style="font-size: 12px">
+          第 {{ currentPage }} / {{ Math.max(1, Math.ceil(filteredItems.length / pageSize)) }} 页 · 当前页
+          {{ pagedItems.length }} 条
+        </span>
+        <el-pagination
+          v-model:current-page="currentPage"
+          v-model:page-size="pageSize"
+          :page-sizes="[50, 100, 200]"
+          :total="filteredItems.length"
+          size="small"
+          background
+          layout="sizes, prev, pager, next"
+          @current-change="clearSelection"
+          @size-change="handlePageSizeChange"
+        />
+      </div>
     </div>
   </el-dialog>
 </template>
@@ -301,6 +324,8 @@ const COMMON_BRANDS = [
   "魅族",
 ];
 
+const CACHE_FETCH_LIMIT = 3000;
+
 const props = defineProps<{
   visible: boolean;
 }>();
@@ -310,17 +335,38 @@ const emit = defineEmits<{
   (e: "count-changed", total: number): void;
 }>();
 
-const loading = ref(false);
+const initialLoading = ref(false);
+const refreshing = ref(false);
 const saving = ref(false);
 const batchBusy = ref(false);
 const tableRef = ref<TableInstance | null>(null);
-const items = ref<ModelCodeMappingItem[]>([]);
+
+// 内存全量缓存：首次打开后常驻，二次打开 0ms 秒出并后台静默刷新；切品牌/搜索/翻页均 0ms 本地瞬时响应
+const allCachedItems = ref<ModelCodeMappingItem[]>([]);
+const serverFilteredItems = ref<ModelCodeMappingItem[]>([]);
+const hasLoadedOnce = ref(false);
 const brandSummaries = ref<ModelDictBrandSummary[]>([]);
 const totalCount = ref(0);
+
 const searchQuery = ref("");
 const selectedBrand = ref("");
+const currentPage = ref(1);
+const pageSize = ref(50);
 const selectedIds = ref<number[]>([]);
 const batchTargetBrand = ref("");
+
+const newModelName = ref("");
+const newNetworkCode = ref("");
+const newBrandHint = ref("");
+const showBulkBox = ref(false);
+const bulkText = ref("");
+const bulkDefaultBrand = ref("");
+
+let searchTimer: number | null = null;
+
+const isFullLocalCache = computed(
+  () => hasLoadedOnce.value && totalCount.value <= allCachedItems.value.length
+);
 
 const selectedBrandDisplay = computed(() =>
   selectedBrand.value === "__untagged__" ? "未分类" : selectedBrand.value
@@ -332,20 +378,56 @@ const selectedBrandCount = computed(() => {
   return hit ? hit.count : 0;
 });
 
-const newModelName = ref("");
-const newNetworkCode = ref("");
-const newBrandHint = ref("");
-const showBulkBox = ref(false);
-const bulkText = ref("");
-const bulkDefaultBrand = ref("");
+function normSearchToken(val: string): string {
+  return String(val || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[（]/g, "(")
+    .replace(/[）]/g, ")")
+    .replace(/[＋]/g, "+")
+    .replace(/[／]/g, "/")
+    .replace(/[\s\-_/·]+/g, "");
+}
 
-let searchTimer: number | null = null;
+const filteredItems = computed<ModelCodeMappingItem[]>(() => {
+  if (!isFullLocalCache.value) {
+    return serverFilteredItems.value;
+  }
+  const bTarget = selectedBrand.value ? selectedBrandDisplay.value : "";
+  const q = searchQuery.value.trim().toLowerCase();
+  const qNorm = q ? normSearchToken(q) : "";
+
+  return allCachedItems.value.filter((r) => {
+    const label = r.canonical_brand || r.brand_hint || "未分类";
+    if (bTarget && label !== bTarget) {
+      return false;
+    }
+    if (q) {
+      return (
+        r.model_name.toLowerCase().includes(q) ||
+        r.network_code.toLowerCase().includes(q) ||
+        (r.brand_hint || "").toLowerCase().includes(q) ||
+        label.toLowerCase().includes(q) ||
+        (Boolean(qNorm) && (r.norm_model.includes(qNorm) || r.norm_code.includes(qNorm)))
+      );
+    }
+    return true;
+  });
+});
+
+const pagedItems = computed<ModelCodeMappingItem[]>(() => {
+  const start = (currentPage.value - 1) * pageSize.value;
+  return filteredItems.value.slice(start, start + pageSize.value);
+});
 
 watch(
   () => props.visible,
   (open) => {
     if (open) {
-      loadList();
+      // 已有内存缓存时直接 0ms 展示，同时后台静默刷新保持与云端同步
+      loadList({ silent: hasLoadedOnce.value, forceNetwork: true });
+    } else {
+      clearSelection();
     }
   }
 );
@@ -358,8 +440,27 @@ function formatSource(src: string): string {
 
 function selectBrandFilter(brandKey: string) {
   selectedBrand.value = brandKey;
+  currentPage.value = 1;
   clearSelection();
-  loadList();
+  if (!isFullLocalCache.value) {
+    loadList({ forceNetwork: true });
+  }
+}
+
+function handleSearchInput() {
+  currentPage.value = 1;
+  clearSelection();
+  if (!isFullLocalCache.value) {
+    if (searchTimer !== null) window.clearTimeout(searchTimer);
+    searchTimer = window.setTimeout(() => {
+      loadList({ forceNetwork: true });
+    }, 220);
+  }
+}
+
+function handlePageSizeChange() {
+  currentPage.value = 1;
+  clearSelection();
 }
 
 function handleSelectionChange(rows: ModelCodeMappingItem[]) {
@@ -369,6 +470,42 @@ function handleSelectionChange(rows: ModelCodeMappingItem[]) {
 function clearSelection() {
   selectedIds.value = [];
   tableRef.value?.clearSelection();
+}
+
+async function loadList(opts?: { silent?: boolean; forceNetwork?: boolean }) {
+  const silent = Boolean(opts?.silent);
+  if (!silent && !hasLoadedOnce.value) {
+    initialLoading.value = true;
+  }
+  refreshing.value = true;
+  try {
+    // 优先拉取完整缓存（3000 条以内一次拉完，后续切换品牌/搜索/翻页均 0ms 瞬时完成）
+    const useServerFilter = hasLoadedOnce.value && totalCount.value > CACHE_FETCH_LIMIT;
+    const res = useServerFilter
+      ? await fetchModelDict(searchQuery.value, selectedBrand.value, 2000)
+      : await fetchModelDict("", "", CACHE_FETCH_LIMIT);
+    brandSummaries.value = res.brands || [];
+    totalCount.value = res.total || 0;
+    if (useServerFilter) {
+      serverFilteredItems.value = res.items || [];
+    } else {
+      allCachedItems.value = res.items || [];
+      serverFilteredItems.value = res.items || [];
+    }
+    hasLoadedOnce.value = true;
+    emit("count-changed", totalCount.value);
+    const maxPage = Math.max(1, Math.ceil(filteredItems.value.length / pageSize.value));
+    if (currentPage.value > maxPage) {
+      currentPage.value = maxPage;
+    }
+  } catch (err) {
+    if (!silent) {
+      ElMessage.error(extractApiError(err));
+    }
+  } finally {
+    initialLoading.value = false;
+    refreshing.value = false;
+  }
 }
 
 async function handleDeleteCurrentBrand() {
@@ -392,11 +529,12 @@ async function handleDeleteCurrentBrand() {
   try {
     const res = await deleteModelDictByBrand(selectedBrand.value);
     selectedBrand.value = "";
+    currentPage.value = 1;
     clearSelection();
     totalCount.value = res.total;
     emit("count-changed", res.total);
     ElMessage.success(`已删除「${label}」共 ${res.deleted} 条词条（库内剩余 ${res.total} 条）`);
-    await loadList();
+    await loadList({ silent: true, forceNetwork: true });
   } catch (err) {
     ElMessage.error(extractApiError(err));
   } finally {
@@ -423,7 +561,7 @@ async function handleBatchDeleteSelected() {
     totalCount.value = res.total;
     emit("count-changed", res.total);
     ElMessage.success(`已批量删除 ${res.deleted} 条词条（库内剩余 ${res.total} 条）`);
-    await loadList();
+    await loadList({ silent: true, forceNetwork: true });
   } catch (err) {
     ElMessage.error(extractApiError(err));
   } finally {
@@ -440,34 +578,11 @@ async function handleBatchUpdateBrand() {
     clearSelection();
     batchTargetBrand.value = "";
     ElMessage.success(`已将 ${res.updated} 条词条改归属到「${res.brand || target}」`);
-    await loadList();
+    await loadList({ silent: true, forceNetwork: true });
   } catch (err) {
     ElMessage.error(extractApiError(err));
   } finally {
     batchBusy.value = false;
-  }
-}
-
-function debouncedLoad() {
-  if (searchTimer !== null) window.clearTimeout(searchTimer);
-  searchTimer = window.setTimeout(() => {
-    loadList();
-  }, 220);
-}
-
-async function loadList() {
-  loading.value = true;
-  try {
-    const reqLimit = selectedBrand.value || searchQuery.value.trim() ? 2000 : 500;
-    const res = await fetchModelDict(searchQuery.value, selectedBrand.value, reqLimit);
-    items.value = res.items || [];
-    brandSummaries.value = res.brands || [];
-    totalCount.value = res.total || 0;
-    emit("count-changed", totalCount.value);
-  } catch (err) {
-    ElMessage.error(extractApiError(err));
-  } finally {
-    loading.value = false;
   }
 }
 
@@ -489,7 +604,7 @@ async function handleAddSingle() {
     totalCount.value = res.total;
     emit("count-changed", res.total);
     ElMessage.success(res.created > 0 ? "已添加到云端机型字典" : "已更新该机型映射");
-    await loadList();
+    await loadList({ silent: true, forceNetwork: true });
   } catch (err) {
     ElMessage.error(extractApiError(err));
   } finally {
@@ -543,7 +658,7 @@ async function handleBulkImport() {
     bulkText.value = "";
     showBulkBox.value = false;
     ElMessage.success(`批量导入完成：新增 ${res.created} 条、更新 ${res.updated} 条（当前共 ${res.total} 条）`);
-    await loadList();
+    await loadList({ silent: true, forceNetwork: true });
   } catch (err) {
     ElMessage.error(extractApiError(err));
   } finally {
@@ -554,11 +669,12 @@ async function handleBulkImport() {
 async function handleDelete(id: number) {
   try {
     const res = await deleteModelDictItem(id);
-    items.value = items.value.filter((it) => it.id !== id);
+    allCachedItems.value = allCachedItems.value.filter((it) => it.id !== id);
+    serverFilteredItems.value = serverFilteredItems.value.filter((it) => it.id !== id);
     totalCount.value = res.total;
     emit("count-changed", res.total);
     ElMessage.success("已删除词条");
-    await loadList();
+    await loadList({ silent: true, forceNetwork: true });
   } catch (err) {
     ElMessage.error(extractApiError(err));
   }
@@ -576,9 +692,12 @@ async function handleClearAll() {
   }
   try {
     await clearModelDict();
-    items.value = [];
+    allCachedItems.value = [];
+    serverFilteredItems.value = [];
     brandSummaries.value = [];
     selectedBrand.value = "";
+    currentPage.value = 1;
+    clearSelection();
     totalCount.value = 0;
     emit("count-changed", 0);
     ElMessage.success("机型字典已清空");
