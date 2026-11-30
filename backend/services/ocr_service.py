@@ -1595,6 +1595,22 @@ def _global_post_clean_and_audit(sheet: Dict[str, Any], doc_type: str = "auto") 
                             }
                         )
 
+    # 1.8 多行容量粘连精准拆回与兜底标黄（仅作用于单格含 >=2 组 RAM+ROM 的明确异常格，正常单容量格 100% 不碰）
+    glued_proxy = {
+        "headers": headers,
+        "rows": new_rows,
+        "warnings": new_warnings,
+        "section_header_rows": new_sec_headers,
+        "style_preset": "quotation",
+    }
+    repaired_rows_glued, _ = _repair_glued_capacity_in_sheet(glued_proxy, flag_unresolved=True)
+    if repaired_rows_glued:
+        for r_rep in repaired_rows_glued:
+            if 0 <= r_rep < len(new_rows):
+                new_sems[r_rep] = _extract_row_semantics(new_rows[r_rep], roles)
+    new_warnings = glued_proxy["warnings"]
+    warn_keys = {(int(w["row"]), int(w["col"])) for w in new_warnings if "row" in w and "col" in w}
+
     # 全局逻辑自检（按区块段检查重复容量、缺价、价格档位倒挂）
     sec_set_new = set(new_sec_headers)
     segments: List[List[int]] = []
@@ -2657,17 +2673,156 @@ def _is_same_family_code_superset(big_raw: str, small_raw: str) -> bool:
     return len(fams) == 1
 
 
-_RAM_ROM_PAIR_RE = re.compile(r"\d{1,2}\s*[+＋]\s*(?:32|64|128|256|512|1024|1t(?:b)?|2t(?:b)?)", re.I)
+_RAM_ROM_PAIR_RE = re.compile(
+    r"\d{1,2}\s*[+＋]\s*(?:(?:32|64|128|256|512|1024)(?:g(?:b)?)?|1t(?:b)?|2t(?:b)?)(?![0-9A-Za-z])",
+    re.I,
+)
+
+
+def _split_glued_capacity_segments(val: str) -> Optional[List[str]]:
+    """
+    将误把上下多行容量粘进同一格的文本按原序拆回独立单容量条目（仅当包含 >=2 组 RAM+ROM 规格时触发）：
+    - 前置版本标签型：如 `典藏版 12+512 素皮版 12+1TB` -> `['典藏版 12+512', '素皮版 12+1TB']`
+    - 后置版本标签 / 纯容量型：如 `12+512 12+512 先锋版` -> `['12+512', '12+512 先锋版']`、`8+256 8+512` -> `['8+256', '8+512']`
+    - 若首尾同时存在难以归属的多余文本，返回 None 交由标黄/Hydrogen 复核，绝不猜测。
+    """
+    s = re.sub(r"\s+", " ", str(val or "")).strip()
+    if not s:
+        return None
+    matches = list(_RAM_ROM_PAIR_RE.finditer(s))
+    if len(matches) < 2:
+        return None
+
+    prefix = s[: matches[0].start()].strip(" /、,;，|")
+    suffix = s[matches[-1].end() :].strip(" /、,;，|")
+    raw_segs: List[str] = []
+
+    if prefix and not suffix:
+        # 前置版本标签型：每条以 RAM+ROM 结尾（如 `典藏版 12+512` / `素皮版 12+1TB`）
+        prev_end = 0
+        for m in matches:
+            raw_segs.append(s[prev_end : m.end()])
+            prev_end = m.end()
+    elif not prefix:
+        # 后置版本标签 / 纯容量型：每条以 RAM+ROM 开头（如 `12+512` / `12+512 先锋版`）
+        for idx, m in enumerate(matches):
+            next_start = matches[idx + 1].start() if idx + 1 < len(matches) else len(s)
+            raw_segs.append(s[m.start() : next_start])
+    else:
+        return None
+
+    cleaned = [re.sub(r"\s+", " ", seg).strip(" /、,;，|") for seg in raw_segs]
+    if len(cleaned) != len(matches):
+        return None
+    if any(not seg or len(list(_RAM_ROM_PAIR_RE.finditer(seg))) != 1 for seg in cleaned):
+        return None
+    return cleaned
+
+
+def _repair_glued_capacity_in_sheet(
+    sheet: Dict[str, Any],
+    flag_unresolved: bool = True,
+) -> Tuple[List[int], int]:
+    """
+    零成本精准拆回连续 N 行同款粘连容量 + 无法 1:1 对应时标黄交 Hydrogen 看图复核：
+    - 仅作用于报价单中「容量列单格包含 >=2 组 RAM+ROM 规格」的明确异常格，正常单容量格 100% 不碰；
+    - 连续 N 行（同机型、同网码、同前置版本列）均粘成同一串且可无歧义拆出恰好 N 段时，按原顺序直接拆回各行并清除粘连/重复告警；
+    - 行数与段数不匹配或首尾歧义时，保持原值不瞎猜，并按 flag_unresolved 打上标黄提示以触发 Hydrogen 看图复核。
+    返回 (repaired_row_indices, flagged_count)。
+    """
+    if sheet.get("style_preset") == "general":
+        return [], 0
+    headers: List[str] = sheet.get("headers") or []
+    rows: List[List[str]] = sheet.get("rows") or []
+    if not headers or not rows:
+        return [], 0
+
+    roles = _detect_column_roles(headers)
+    model_col = roles.get("model_col")
+    cap_col = roles.get("cap_col")
+    code_col = roles.get("code_col")
+    meta_cols_list: List[int] = roles.get("meta_cols") or []
+    if model_col is None or cap_col is None:
+        return [], 0
+
+    sec_set = {int(x) for x in (sheet.get("section_header_rows") or [])}
+    warnings: List[Dict[str, Any]] = list(sheet.get("warnings") or [])
+    warn_pos = {(int(w.get("row", -1)), int(w.get("col", -1))) for w in warnings}
+
+    def _row_group_key(ri: int) -> Tuple[str, ...]:
+        r = rows[ri]
+        m_val = _norm_compare_token(r[model_col] if model_col < len(r) else "")
+        cd_val = _norm_compare_token(r[code_col] if (code_col is not None and code_col < len(r)) else "")
+        metas = tuple(_norm_compare_token(r[mc] if mc < len(r) else "") for mc in meta_cols_list)
+        cap_norm = re.sub(r"\s+", " ", str(r[cap_col] if cap_col < len(r) else "")).strip().lower()
+        return (m_val, cd_val, cap_norm) + metas
+
+    repaired_rows: List[int] = []
+    repaired_set: set = set()
+    flagged_count = 0
+    i = 0
+    n_rows = len(rows)
+
+    while i < n_rows:
+        if i in sec_set or cap_col >= len(rows[i]):
+            i += 1
+            continue
+        raw_cap = str(rows[i][cap_col] or "").strip()
+        if len(list(_RAM_ROM_PAIR_RE.finditer(raw_cap))) < 2:
+            i += 1
+            continue
+
+        g_key = _row_group_key(i)
+        j = i + 1
+        while j < n_rows and j not in sec_set and cap_col < len(rows[j]) and _row_group_key(j) == g_key:
+            j += 1
+
+        run_len = j - i
+        segs = _split_glued_capacity_segments(raw_cap)
+        if segs is not None and len(segs) == run_len and run_len >= 2:
+            for k, seg in enumerate(segs):
+                r_idx = i + k
+                rows[r_idx][cap_col] = seg
+                repaired_rows.append(r_idx)
+                repaired_set.add(r_idx)
+        elif flag_unresolved:
+            for r_idx in range(i, j):
+                if (r_idx, cap_col) not in warn_pos:
+                    warn_pos.add((r_idx, cap_col))
+                    warnings.append(
+                        {
+                            "row": r_idx,
+                            "col": cap_col,
+                            "reason": f"疑似多行容量粘连（原识别：{raw_cap}），请对照原图核对单行容量",
+                        }
+                    )
+                    flagged_count += 1
+        i = j
+
+    if repaired_set:
+        warnings = [
+            w
+            for w in warnings
+            if not (
+                int(w.get("row", -1)) in repaired_set
+                and int(w.get("col", -1)) == cap_col
+                and any(k in str(w.get("reason") or "") for k in ("容量粘连", "重复容量"))
+            )
+        ]
+
+    sheet["warnings"] = warnings
+    return repaired_rows, flagged_count
 
 
 def _is_glued_multi_cap_vs_clean(glued_val: str, clean_val: str) -> bool:
     """
-    识别副模型误把上下两行容量粘成一串的典型幻觉（如 `典藏版 12+512 素皮版 12+1TB` vs 干净的 `典藏版 12+512`）：
-    仅当一方包含 >=2 组不同的 RAM+ROM 容量对、另一方恰好是 1 组 RAM+ROM 且完整作为前者子串出现时返回 True。
+    识别副模型误把上下两行容量粘成一串的典型幻觉（如 `典藏版 12+512 素皮版 12+1TB` vs 干净的 `典藏版 12+512`，
+    或 `12+512 12+512 先锋版` vs 干净的 `12+512`）：
+    仅当一方包含 >=2 组 RAM+ROM 容量对、另一方恰好是 1 组 RAM+ROM 且完整作为前者子串出现时返回 True。
     """
-    g_pairs = {re.sub(r"\s+", "", m.group(0)).lower() for m in _RAM_ROM_PAIR_RE.finditer(str(glued_val or ""))}
-    c_pairs = {re.sub(r"\s+", "", m.group(0)).lower() for m in _RAM_ROM_PAIR_RE.finditer(str(clean_val or ""))}
-    if len(g_pairs) < 2 or len(c_pairs) != 1:
+    g_matches = list(_RAM_ROM_PAIR_RE.finditer(str(glued_val or "")))
+    c_matches = list(_RAM_ROM_PAIR_RE.finditer(str(clean_val or "")))
+    if len(g_matches) < 2 or len(c_matches) != 1:
         return False
     g_norm = _norm_cap_compare(glued_val)
     c_norm = _norm_cap_compare(clean_val)
@@ -3353,7 +3508,12 @@ def extract_tables_from_image(
         dual_conflicts = _cross_verify_dual_sheets(raw_sheets, sec_raw, used_model, secondary_model_used)
         dual_verified = True
 
-        # 仅当存在未解决分歧格时：1) 先用 0 Token 云端字典预消歧省下 Hydrogen 额度；2) 若开启内联 Hydrogen 则使用 high 分辨率+充足预算复核
+    # 无论双模型一致还是单模型降级：先零成本拆回连续多行同款粘连容量，对不上行数则标黄交由 Hydrogen 看图复核
+    for rsh in raw_sheets:
+        _repair_glued_capacity_in_sheet(rsh, flag_unresolved=True)
+
+    # 仅当存在未解决分歧/粘连标黄格时：1) 先用 0 Token 云端字典预消歧省下 Hydrogen 额度；2) 若开启内联 Hydrogen 则使用 high 分辨率+充足预算复核
+    if dual_verified or dual_verify:
         remaining_warns = sum(len(sh.get("warnings") or []) for sh in raw_sheets)
         if remaining_warns > 0 and dict_precheck_fn is not None:
             try:
