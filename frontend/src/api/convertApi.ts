@@ -345,12 +345,12 @@ function triggerBlobDownload(blob: Blob, fallbackName: string, contentDispositio
 }
 
 export async function fetchAuthStatus(): Promise<AuthStatus> {
-  const { data } = await http.get<AuthStatus>("/auth/status");
+  const { data } = await http.get<AuthStatus>("/auth/status", { timeout: 10000 });
   return data;
 }
 
 export async function loginWithPassword(username: string, password: string): Promise<LoginResponse> {
-  const { data } = await http.post<LoginResponse>("/auth/login", { username, password });
+  const { data } = await http.post<LoginResponse>("/auth/login", { username, password }, { timeout: 15000 });
   setStoredAuthToken(data.access_token);
   return data;
 }
@@ -366,12 +366,12 @@ export async function fetchHealth() {
     model?: string;
     b2_configured?: boolean;
     b2_bucket?: string;
-  }>("/health");
+  }>("/health", { timeout: 8000 });
   return data;
 }
 
 export async function fetchQuota(): Promise<QuotaInfo> {
-  const { data } = await http.get<QuotaInfo>("/quota");
+  const { data } = await http.get<QuotaInfo>("/quota", { timeout: 22000 });
   return data;
 }
 
@@ -461,28 +461,37 @@ export async function createBatchJob(params: {
   totalItems: number;
   clientId?: string;
 }): Promise<BatchJob> {
-  const { data } = await http.post<BatchJob>("/jobs", {
-    title: params.title,
-    mode: params.mode,
-    output_mode: params.outputMode,
-    merge_per_image: params.mergePerImage,
-    total_items: params.totalItems,
-    client_id: params.clientId || getClientSessionId(),
-  });
+  const { data } = await http.post<BatchJob>(
+    "/jobs",
+    {
+      title: params.title,
+      mode: params.mode,
+      output_mode: params.outputMode,
+      merge_per_image: params.mergePerImage,
+      total_items: params.totalItems,
+      client_id: params.clientId || getClientSessionId(),
+    },
+    { timeout: 25000 }
+  );
   return data;
 }
 
 export async function fetchActiveJobs(clientId?: string): Promise<ActiveJobsResponse> {
   const { data } = await http.get<ActiveJobsResponse>("/jobs/active", {
     params: { client_id: clientId || getClientSessionId() },
+    timeout: 12000,
   });
   return data;
 }
 
 export async function sendJobHeartbeat(jobUid: string, clientId?: string): Promise<void> {
-  await http.post(`/jobs/${jobUid}/heartbeat`, {
-    client_id: clientId || getClientSessionId(),
-  });
+  await http.post(
+    `/jobs/${jobUid}/heartbeat`,
+    {
+      client_id: clientId || getClientSessionId(),
+    },
+    { timeout: 12000 }
+  );
 }
 
 export async function resumeBatchJob(
@@ -495,9 +504,13 @@ export async function resumeBatchJob(
   completed_indices: number[];
   completed_meta: Record<string, { quote_title: string; row_count: number; warning_count: number }>;
 }> {
-  const { data } = await http.post(`/jobs/${jobUid}/resume`, {
-    client_id: clientId || getClientSessionId(),
-  });
+  const { data } = await http.post(
+    `/jobs/${jobUid}/resume`,
+    {
+      client_id: clientId || getClientSessionId(),
+    },
+    { timeout: 25000 }
+  );
   return data;
 }
 

@@ -10,10 +10,10 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import update
+from sqlalchemy import delete as sa_delete, text, update
 from sqlmodel import Session, desc, select
 
-from database import DB_MODE, _get_clean_env, get_session
+from database import DB_MODE, _get_clean_env, bulk_insert_models, get_session
 from models import BatchJob, BatchJobItem, ConversionRecord, DailyQuota, ModelCodeMapping, utc_now_str, utc_today_str
 from services.auth_service import require_auth
 from services.b2_storage import (
@@ -149,23 +149,25 @@ def _seconds_since(ts: Optional[str]) -> float:
 
 
 def _save_client_lock(session: Session, job_uid: str, client_id: str) -> None:
+    """无 SELECT 往返直接覆写客户端运行锁（DELETE + executemany 缓冲入同一次 Turso pipeline 提交）。"""
     if not client_id:
         return
     lock_key = f"{CLIENT_LOCK_PREFIX}{job_uid}"
-    row = session.exec(select(DailyQuota).where(DailyQuota.quota_date == lock_key)).first()
     now_str = utc_now_str()
-    if not row:
-        row = DailyQuota(
-            quota_date=lock_key,
-            client_key=client_id[:64],
-            used_count=0,
-            daily_limit=0,
-            updated_at=now_str,
-        )
-    else:
-        row.client_key = client_id[:64]
-        row.updated_at = now_str
-    session.add(row)
+    session.execute(sa_delete(DailyQuota).where(DailyQuota.quota_date == lock_key))
+    bulk_insert_models(
+        session,
+        DailyQuota,
+        [
+            {
+                "quota_date": lock_key,
+                "client_key": client_id[:64],
+                "used_count": 0,
+                "daily_limit": 0,
+                "updated_at": now_str,
+            }
+        ],
+    )
 
 
 def _get_client_lock(session: Session, job_uid: str) -> str:
@@ -174,9 +176,7 @@ def _get_client_lock(session: Session, job_uid: str) -> str:
 
 
 def _delete_client_lock(session: Session, job_uid: str) -> None:
-    rows = session.exec(select(DailyQuota).where(DailyQuota.quota_date == f"{CLIENT_LOCK_PREFIX}{job_uid}")).all()
-    for r in rows:
-        session.delete(r)
+    session.execute(sa_delete(DailyQuota).where(DailyQuota.quota_date == f"{CLIENT_LOCK_PREFIX}{job_uid}"))
 
 
 def _reconcile_job_state(
@@ -311,14 +311,41 @@ def _validate_upload_image(up_file: UploadFile, raw_bytes: bytes, idx: int) -> s
 
 @router.get("/quota")
 def get_quota(session: Session = Depends(get_session)) -> Dict[str, Any]:
-    quota = _get_or_create_today_quota(session)
+    """单次 SQL 合并读取今日额度与云端字典总数（将 2 次 Turso 往返压缩为 1 次，大幅降低启动延迟）。"""
+    today = utc_today_str()
+    row = session.exec(
+        text(
+            "SELECT "
+            "(SELECT used_count FROM dailyquota WHERE quota_date = :today AND client_key = 'default' LIMIT 1), "
+            "(SELECT daily_limit FROM dailyquota WHERE quota_date = :today AND client_key = 'default' LIMIT 1), "
+            "(SELECT COUNT(*) FROM modelcodemapping)"
+        ).bindparams(today=today)
+    ).first()
+
+    if row is not None and row[0] is not None and row[1] is not None:
+        used_cnt = int(row[0])
+        daily_lim = int(row[1])
+        dict_cnt = int(row[2] or 0)
+        is_unlimited = daily_lim <= 0
+        quota_payload = {
+            "quota_date": today,
+            "used_count": used_cnt,
+            "daily_limit": daily_lim,
+            "unlimited": is_unlimited,
+            "remaining": -1 if is_unlimited else max(0, daily_lim - used_cnt),
+        }
+    else:
+        quota = _get_or_create_today_quota(session)
+        quota_payload = _format_quota_payload(quota)
+        dict_cnt = int(row[2] or 0) if (row is not None and len(row) >= 3) else count_mappings(session)
+
     return {
-        **_format_quota_payload(quota),
+        **quota_payload,
         "gemini_configured": has_gemini_key(),
         "gemini_key_count": get_gemini_key_count(),
         "model": get_active_model(),
         "b2_configured": b2_is_enabled(),
-        "model_dict_count": count_mappings(session),
+        "model_dict_count": dict_cnt,
     }
 
 
@@ -505,6 +532,11 @@ def create_batch_job(req: CreateJobRequest, session: Session = Depends(get_sessi
         raise HTTPException(status_code=400, detail="单批次支持 1~20 张表格图片")
 
     job_uid = uuid.uuid4().hex[:12]
+    now_str = utc_now_str()
+    storage_backend = "b2" if b2_is_enabled() else "local"
+    # 客户端锁先缓冲入同一次 pipeline，随 BatchJob INSERT 单次往返原子提交（4 次往返压缩为 1 次！）
+    if req.client_id:
+        _save_client_lock(session, job_uid, req.client_id)
     job = BatchJob(
         job_uid=job_uid,
         title=_safe_filename(req.title, "批量表格任务"),
@@ -515,16 +547,30 @@ def create_batch_job(req: CreateJobRequest, session: Session = Depends(get_sessi
         completed_items=0,
         failed_items=0,
         status="running",
-        storage_backend="b2" if b2_is_enabled() else "local",
-        created_at=utc_now_str(),
-        updated_at=utc_now_str(),
+        storage_backend=storage_backend,
+        created_at=now_str,
+        updated_at=now_str,
     )
     session.add(job)
-    if req.client_id:
-        _save_client_lock(session, job_uid, req.client_id)
     session.commit()
-    session.refresh(job)
-    return job.model_dump()
+    return {
+        "id": job.id,
+        "job_uid": job.job_uid,
+        "title": job.title,
+        "mode": job.mode,
+        "output_mode": job.output_mode,
+        "merge_per_image": job.merge_per_image,
+        "total_items": job.total_items,
+        "completed_items": job.completed_items,
+        "failed_items": job.failed_items,
+        "status": job.status,
+        "zip_b2_key": job.zip_b2_key,
+        "zip_filename": job.zip_filename,
+        "json_b2_key": job.json_b2_key,
+        "storage_backend": job.storage_backend,
+        "created_at": job.created_at,
+        "updated_at": job.updated_at,
+    }
 
 
 @router.get("/jobs/active")
@@ -532,16 +578,40 @@ def get_active_running_jobs(
     client_id: str = Query(default=""),
     session: Session = Depends(get_session),
 ) -> Dict[str, Any]:
-    """查询当前是否有正在运行中的批处理任务（用于多台电脑同时打开时友好提示「另一台设备正在跑」）。"""
+    """查询当前是否有正在运行中的批处理任务（批量查子项与锁，杜绝 N+1 往返放大延迟）。"""
     running_jobs = list(
         session.exec(select(BatchJob).where(BatchJob.status == "running").order_by(desc(BatchJob.id)).limit(10)).all()
     )
+    if not running_jobs:
+        return {
+            "has_other_active": False,
+            "other_active_jobs": [],
+            "active_jobs": [],
+        }
+
+    job_uids = [j.job_uid for j in running_jobs]
+    lock_keys = [f"{CLIENT_LOCK_PREFIX}{uid}" for uid in job_uids]
+    all_items = session.exec(
+        select(BatchJobItem).where(BatchJobItem.job_uid.in_(job_uids)).order_by(BatchJobItem.item_index)
+    ).all()
+    items_by_uid: Dict[str, List[BatchJobItem]] = {}
+    for it in all_items:
+        items_by_uid.setdefault(it.job_uid, []).append(it)
+
+    lock_rows = session.exec(select(DailyQuota).where(DailyQuota.quota_date.in_(lock_keys))).all()
+    locks_by_uid: Dict[str, str] = {
+        str(r.quota_date)[len(CLIENT_LOCK_PREFIX) :]: str(r.client_key or "")
+        for r in lock_rows
+        if str(r.quota_date).startswith(CLIENT_LOCK_PREFIX)
+    }
+
     active_list: List[Dict[str, Any]] = []
     other_active: List[Dict[str, Any]] = []
     any_reconciled = False
 
     for j in running_jobs:
-        real_completed, _, changed = _reconcile_job_state(session, j)
+        j_items = items_by_uid.get(j.job_uid, [])
+        real_completed, _, changed = _reconcile_job_state(session, j, j_items)
         if changed:
             any_reconciled = True
         if j.status != "running":
@@ -549,7 +619,7 @@ def get_active_running_jobs(
         age_sec = _seconds_since(j.updated_at or j.created_at)
         if age_sec > ACTIVE_HEARTBEAT_WINDOW_SECONDS:
             continue
-        owner_cid = _get_client_lock(session, j.job_uid)
+        owner_cid = locks_by_uid.get(j.job_uid, "")
         is_self = bool(client_id and owner_cid and owner_cid == client_id)
         info = {
             "job_uid": j.job_uid,
@@ -581,19 +651,17 @@ def job_heartbeat(
     req: HeartbeatRequest,
     session: Session = Depends(get_session),
 ) -> Dict[str, Any]:
-    """运行中客户端每 20 秒续期心跳，确保多电脑实时感知运行进度，断线 2 分钟自动失效。"""
-    job = session.exec(select(BatchJob).where(BatchJob.job_uid == job_uid)).first()
-    if not job:
-        raise HTTPException(status_code=404, detail="未找到对应的批处理任务")
-    if job.status == "running":
-        job.updated_at = utc_now_str()
-        real_completed, _, _ = _reconcile_job_state(session, job)
-        if req.client_id:
-            _save_client_lock(session, job_uid, req.client_id)
-        session.add(job)
-        session.commit()
-        return {"ok": True, "completed_items": real_completed, "total_items": job.total_items}
-    return {"ok": False, "status": job.status}
+    """运行中客户端续期心跳：单次写入管线更新 updated_at 与锁，避免每 20s 触发多轮 SELECT 拖慢连接池。"""
+    now_str = utc_now_str()
+    session.execute(
+        update(BatchJob)
+        .where(BatchJob.job_uid == job_uid, BatchJob.status == "running")
+        .values(updated_at=now_str)
+    )
+    if req.client_id:
+        _save_client_lock(session, job_uid, req.client_id)
+    session.commit()
+    return {"ok": True}
 
 
 @router.post("/jobs/{job_uid}/resume")
@@ -1364,19 +1432,16 @@ def clear_all_records(session: Session = Depends(get_session)) -> Dict[str, Any]
     except Exception as exc:
         storage_warning = str(exc)
 
-    items = session.exec(select(BatchJobItem)).all()
-    jobs = session.exec(select(BatchJob)).all()
-    records = session.exec(select(ConversionRecord)).all()
+    cnt_row = session.exec(
+        text("SELECT (SELECT COUNT(*) FROM batchjob), (SELECT COUNT(*) FROM conversionrecord)")
+    ).first()
+    deleted_jobs = int(cnt_row[0] or 0) if cnt_row else 0
+    deleted_records = int(cnt_row[1] or 0) if cnt_row else 0
 
-    deleted_jobs = len(jobs)
-    deleted_records = len(records)
-
-    for it in items:
-        session.delete(it)
-    for j in jobs:
-        session.delete(j)
-    for r in records:
-        session.delete(r)
+    session.execute(sa_delete(BatchJobItem))
+    session.execute(sa_delete(BatchJob))
+    session.execute(sa_delete(ConversionRecord))
+    session.execute(sa_delete(DailyQuota).where(DailyQuota.quota_date.like(f"{CLIENT_LOCK_PREFIX}%")))
     session.commit()
 
     return {

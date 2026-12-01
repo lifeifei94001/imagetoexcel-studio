@@ -3,12 +3,14 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Generator, Iterable, List, Optional, Tuple
 
 import requests
+from requests.adapters import HTTPAdapter
 from sqlalchemy import event, insert as sa_insert, text
 from sqlalchemy.pool import NullPool
 from sqlmodel import Session, SQLModel, create_engine
@@ -242,13 +244,50 @@ class TursoHttpCursor:
         self._pos = 0
 
 
+_turso_tls = threading.local()
+_db_init_lock = threading.Lock()
+
+
+def _create_turso_http_session() -> requests.Session:
+    sess = requests.Session()
+    adapter = HTTPAdapter(pool_connections=32, pool_maxsize=64)
+    sess.mount("https://", adapter)
+    sess.mount("http://", adapter)
+    return sess
+
+
+def _get_thread_turso_session() -> requests.Session:
+    sess = getattr(_turso_tls, "session", None)
+    if sess is None:
+        sess = _create_turso_http_session()
+        _turso_tls.session = sess
+    return sess
+
+
+def _reset_thread_turso_session() -> requests.Session:
+    old = getattr(_turso_tls, "session", None)
+    if old is not None:
+        try:
+            old.close()
+        except Exception:
+            pass
+    sess = _create_turso_http_session()
+    _turso_tls.session = sess
+    return sess
+
+
 class TursoHttpConnection:
-    def __init__(self, pipeline_url: str, auth_token: str, http_session: requests.Session) -> None:
+    def __init__(self, pipeline_url: str, auth_token: str, http_session: Optional[requests.Session] = None) -> None:
         self.pipeline_url = pipeline_url
         self.auth_token = auth_token
-        self.http_session = http_session
+        self._explicit_session = http_session
         self.isolation_level = None
         self._pending_writes: List[Dict[str, Any]] = []
+
+    def _get_session(self) -> requests.Session:
+        if self._explicit_session is not None:
+            return self._explicit_session
+        return _get_thread_turso_session()
 
     def _send_pipeline(self, execute_requests: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         payload = {"requests": execute_requests + [{"type": "close"}]}
@@ -258,17 +297,21 @@ class TursoHttpConnection:
 
         last_exc: Optional[Exception] = None
         for attempt in range(3):
+            sess = self._get_session()
             try:
-                resp = self.http_session.post(self.pipeline_url, json=payload, headers=headers, timeout=45)
+                resp = sess.post(self.pipeline_url, json=payload, headers=headers, timeout=(6.0, 22.0))
             except requests.RequestException as exc:
                 last_exc = exc
-                # 清理已失效的 keep-alive 空闲连接，立即重建新连接重试（攻克 RemoteDisconnected）
-                try:
-                    self.http_session.close()
-                except Exception:
-                    pass
+                # 仅重置当前线程私有的 Session，绝不关闭其他并发请求正在使用的连接池，彻底杜绝连接池雪崩！
+                if self._explicit_session is None:
+                    _reset_thread_turso_session()
+                else:
+                    try:
+                        self._explicit_session.close()
+                    except Exception:
+                        pass
                 if attempt < 2:
-                    time.sleep(0.4 * (attempt + 1))
+                    time.sleep(0.35 * (attempt + 1))
                     continue
                 raise sqlite3.OperationalError(f"Turso 网络连接闪断，重试 3 次仍失败：{exc}") from exc
 
@@ -339,11 +382,10 @@ if TURSO_DATABASE_URL:
     _clean_host = _normalize_turso_host(TURSO_DATABASE_URL)
     _scheme = "http" if _clean_host.startswith(("127.0.0.1", "localhost")) else "https"
     _pipeline_url = f"{_scheme}://{_clean_host}/v2/pipeline"
-    _http_session = requests.Session()
     DB_MODE = "turso"
     engine = create_engine(
         "sqlite://",
-        creator=lambda: TursoHttpConnection(_pipeline_url, TURSO_AUTH_TOKEN, _http_session),
+        creator=lambda: TursoHttpConnection(_pipeline_url, TURSO_AUTH_TOKEN),
         poolclass=NullPool,
     )
 else:
@@ -384,42 +426,45 @@ _db_initialized = False
 
 
 def ensure_db_ready() -> None:
-    """幂等冷启动数据库自检：先查 sqlite_master，仅当缺表时增量建表（兼容 SQLAlchemy Row 与并发冷启动）。"""
+    """幂等冷启动数据库自检：带进程锁防并发冷启动重复扫表，仅当缺表时增量建表。"""
     global _db_initialized
     if _db_initialized:
         return
-    table_names = list(SQLModel.metadata.tables.keys())
-    try:
-        with Session(engine) as session:
-            if table_names:
-                placeholders = ", ".join(f"'{name}'" for name in table_names)
-                rows = session.exec(
-                    text(f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({placeholders})")
-                ).all()
-                existing_names = {
-                    str(r[0] if hasattr(r, "__getitem__") and not isinstance(r, str) else r)
-                    for r in rows
-                }
-                missing_tables = [
-                    SQLModel.metadata.tables[name]
-                    for name in table_names
-                    if name not in existing_names
-                ]
-                if missing_tables:
-                    SQLModel.metadata.create_all(engine, tables=missing_tables, checkfirst=True)
-            else:
-                SQLModel.metadata.create_all(engine, checkfirst=True)
-        _db_initialized = True
-    except Exception as exc:
-        if "already exists" in str(exc).lower():
-            _db_initialized = True
+    with _db_init_lock:
+        if _db_initialized:
             return
+        table_names = list(SQLModel.metadata.tables.keys())
         try:
-            SQLModel.metadata.create_all(engine, checkfirst=True)
-        except Exception as inner_exc:
-            if "already exists" not in str(inner_exc).lower():
-                raise
-        _db_initialized = True
+            with Session(engine) as session:
+                if table_names:
+                    placeholders = ", ".join(f"'{name}'" for name in table_names)
+                    rows = session.exec(
+                        text(f"SELECT name FROM sqlite_master WHERE type='table' AND name IN ({placeholders})")
+                    ).all()
+                    existing_names = {
+                        str(r[0] if hasattr(r, "__getitem__") and not isinstance(r, str) else r)
+                        for r in rows
+                    }
+                    missing_tables = [
+                        SQLModel.metadata.tables[name]
+                        for name in table_names
+                        if name not in existing_names
+                    ]
+                    if missing_tables:
+                        SQLModel.metadata.create_all(engine, tables=missing_tables, checkfirst=True)
+                else:
+                    SQLModel.metadata.create_all(engine, checkfirst=True)
+            _db_initialized = True
+        except Exception as exc:
+            if "already exists" in str(exc).lower():
+                _db_initialized = True
+                return
+            try:
+                SQLModel.metadata.create_all(engine, checkfirst=True)
+            except Exception as inner_exc:
+                if "already exists" not in str(inner_exc).lower():
+                    raise
+            _db_initialized = True
 
 
 def get_session() -> Generator[Session, None, None]:
