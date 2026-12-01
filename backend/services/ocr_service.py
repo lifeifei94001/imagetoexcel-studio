@@ -77,7 +77,9 @@ TABLE_EXTRACTION_SCHEMA: Dict[str, Any] = {
     "required": ["title", "sheets"],
 }
 
+# 旗舰第三裁决模型链：优先使用 gemini-4-hydrogen；遇 503 高峰拥堵先换 Key 退避重试，仍不可用/RPD 耗尽时自动无缝降级到独立第三免费视觉 Flash 模型（与 3.5/3.1 Flash Lite 独立）
 HYDROGEN_JUDGE_MODEL = "gemini-4-hydrogen"
+CONFLICT_JUDGE_FALLBACK_MODELS = ("gemini-3.8-flash", "gemini-2.5-flash")
 
 CONFLICT_JUDGE_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -1824,7 +1826,7 @@ def _clean_quotation_rows(
                 primary[ci] = s_val
         return primary
 
-    # 记录原有刻意留空的告警单元格（双模型分歧留空 / 防串行留空），清洗阶段严禁覆盖或丢弃这些行
+    # 记录原有刻意留空的告警单元格（双模型分歧留空 / 防串行留空），清洗阶段严禁覆盖或丢弃这些行（同时保护型号列与网络型号列！）
     orig_protected_model_rows: set = {
         int(w["row"])
         for w in (warnings or [])
@@ -1832,7 +1834,19 @@ def _clean_quotation_rows(
         and int(w["col"]) == model_col
         and _is_protected_blank_warning(w.get("reason", ""))
     }
+    orig_protected_code_rows: set = (
+        {
+            int(w["row"])
+            for w in (warnings or [])
+            if str(w.get("col", "")).isdigit()
+            and int(w["col"]) == code_col
+            and _is_protected_blank_warning(w.get("reason", ""))
+        }
+        if code_col is not None
+        else set()
+    )
     step1_protected: set = {step1_map[orig_r] for orig_r in orig_protected_model_rows if orig_r in step1_map}
+    step1_protected_code: set = {step1_map[orig_r] for orig_r in orig_protected_code_rows if orig_r in step1_map}
     extra_step2_warnings: List[Dict[str, Any]] = []
 
     # 第二遍：去除切片交界处「缺型号但容量+价格与下一行完全相同」的残缺行 + 多层嵌套合并列向下继承
@@ -1866,7 +1880,9 @@ def _clean_quotation_rows(
             # 若为双模型分歧刻意留空的保护行，原样保留空机型并打断向下继承
             if idx in step1_protected:
                 last_model = ""
-                if cur_code_val:
+                if idx in step1_protected_code:
+                    last_code = ""
+                elif cur_code_val:
                     last_code = cur_code_val
                 step2_map[idx] = len(step2_rows)
                 step2_rows.append(r)
@@ -1908,7 +1924,10 @@ def _clean_quotation_rows(
             if last_model and (c_val or p_sig):
                 r[model_col] = last_model
                 if code_col is not None and code_col < len(r):
-                    if cur_code_val:
+                    if idx in step1_protected_code:
+                        # 该行网络型号因双模型分歧被刻意留空，严禁继承上一行旧网码，同时打断后续误继承
+                        last_code = ""
+                    elif cur_code_val:
                         last_code = cur_code_val
                     elif last_code:
                         r[code_col] = last_code
@@ -1939,7 +1958,10 @@ def _clean_quotation_rows(
                 last_metas = {}
             last_model = m_val
             if code_col is not None and code_col < len(r):
-                if cur_code_val:
+                if idx in step1_protected_code:
+                    # 关键护栏：网络型号被双模型分歧刻意留空（如 MATE X2 5G 的 TET-AN50 vs TET-AN00 TET-AN10），严禁用上一行旧网码覆盖！
+                    last_code = ""
+                elif cur_code_val:
                     last_code = cur_code_val
                 elif last_code:
                     r[code_col] = last_code
@@ -1956,9 +1978,11 @@ def _clean_quotation_rows(
     # 第三遍：智能消除相邻 1~6 行内的「同容量 + 同价格序列 + 截断/兼容机型名」重复行
     # 典型案例：切片缝把 17pro 截断成 17，或把 13 PRO 的 512/1T 错标成 13 / A2634
     # 注意：受保护的刻意留空行（双模型分歧/跨族防串行留空）以及不同网络型号编码的独立机型绝不误合并！
-    step2_protected: set = {step2_map[s1_i] for s1_i in step1_protected if s1_i in step2_map} | {
-        int(ew["step2_row"]) for ew in extra_step2_warnings
-    }
+    step2_protected: set = (
+        {step2_map[s1_i] for s1_i in step1_protected if s1_i in step2_map}
+        | {step2_map[s1_i] for s1_i in step1_protected_code if s1_i in step2_map}
+        | {int(ew["step2_row"]) for ew in extra_step2_warnings}
+    )
     cleaned_rows: List[List[str]] = []
     cleaned_protected: set = set()
     step3_map: Dict[int, int] = {}
@@ -3039,8 +3063,9 @@ def _run_hydrogen_conflict_judge(
     """
     if not raw_sheets:
         return 0, "no_conflicts", ""
-    if not _has_healthy_key_for_model(api_keys, HYDROGEN_JUDGE_MODEL):
-        return 0, "rpd_exhausted", "Hydrogen 免费额度冷却中"
+    judge_chain = (HYDROGEN_JUDGE_MODEL,) + tuple(CONFLICT_JUDGE_FALLBACK_MODELS)
+    if not any(_has_healthy_key_for_model(api_keys, m) for m in judge_chain):
+        return 0, "rpd_exhausted", "第三裁决模型免费额度冷却中"
     rem_sec = deadline - time.monotonic()
     if rem_sec < 8.0:
         return 0, "timeout", f"剩余预算不足({rem_sec:.1f}s)"
@@ -3119,37 +3144,88 @@ def _run_hydrogen_conflict_judge(
     )
 
     t0 = time.monotonic()
-    req_timeout = min(42, max(8, int(rem_sec - 1.0)))
     err_msg = ""
-    try:
-        judged, err_msg, _ = _call_single_gemini_model(
-            HYDROGEN_JUDGE_MODEL,
-            judge_instruction,
-            b64_data,
-            mime_type,
-            headers,
-            api_key,
-            req_timeout,
-            target_resolution,
-            deadline,
-            api_keys,
-            response_schema=CONFLICT_JUDGE_SCHEMA,
-        )
-    except Exception as exc:
-        err_msg = str(exc)
-        judged = None
+    judged: Optional[Dict[str, Any]] = None
+    judge_model_used = HYDROGEN_JUDGE_MODEL
+    tried_log: List[str] = []
+    saw_rpd = False
+    saw_non_rpd_err = False
+
+    for cand_model in judge_chain:
+        if not _has_healthy_key_for_model(api_keys, cand_model):
+            continue
+        max_attempts = 2 if cand_model == HYDROGEN_JUDGE_MODEL else 1
+        for attempt_i in range(max_attempts):
+            rem_now = deadline - time.monotonic()
+            if rem_now < 5.0:
+                err_msg = err_msg or f"剩余预算不足({rem_now:.1f}s)"
+                break
+            per_req_cap = 26 if cand_model == HYDROGEN_JUDGE_MODEL else 20
+            req_timeout = min(per_req_cap, max(6, int(rem_now - 1.0)))
+            try:
+                cand_judged, cand_err, _ = _call_single_gemini_model(
+                    cand_model,
+                    judge_instruction,
+                    b64_data,
+                    mime_type,
+                    headers,
+                    api_key,
+                    req_timeout,
+                    target_resolution,
+                    deadline,
+                    api_keys,
+                    response_schema=CONFLICT_JUDGE_SCHEMA,
+                )
+            except Exception as exc:
+                cand_judged, cand_err = None, str(exc)
+
+            if isinstance(cand_judged, dict) and isinstance(cand_judged.get("fixes"), list):
+                judged = cand_judged
+                judge_model_used = cand_model
+                break
+
+            if isinstance(cand_judged, dict) and "fixes" not in cand_judged:
+                cand_err = f"{cand_model} 返回缺少 fixes 字段"
+            err_msg = cand_err or err_msg
+            low_cand = (cand_err or "").lower()
+            tried_log.append(f"{cand_model}#{attempt_i + 1}:{(cand_err or 'empty')[:70]}")
+
+            if "rpd" in low_cand or "今日额度" in (cand_err or ""):
+                saw_rpd = True
+                break
+            saw_non_rpd_err = True
+            # 若备选模型明确返回 404 / not found / not supported，立即进入长冷却避免后续切片重复空跑
+            if cand_model != HYDROGEN_JUDGE_MODEL and (
+                "http 404" in low_cand
+                or "not found" in low_cand
+                or "not supported" in low_cand
+                or "unknown model" in low_cand
+            ):
+                for k_item in api_keys:
+                    _mark_key_cooldown(k_item, cand_model, 3600.0)
+                break
+            # Hydrogen 遇到瞬时 503/502/504/RPM 限流时，短暂退避 1.2s 后自动换 Key 重试 1 次；仍拥堵则立刻切备选独立 Flash
+            is_transient = any(tok in low_cand for tok in ("http 503", "http 502", "http 504", "http 500", "rpm 429", "high demand"))
+            if is_transient and attempt_i + 1 < max_attempts and (deadline - time.monotonic()) >= 12.0:
+                time.sleep(1.2)
+                continue
+            break
+
+        if isinstance(judged, dict):
+            break
+
     elapsed = time.monotonic() - t0
 
     if not isinstance(judged, dict):
         low_err = (err_msg or "").lower()
-        if "rpd" in low_err or "今日额度" in err_msg:
+        if (saw_rpd and not saw_non_rpd_err) or ("rpd" in low_err or "今日额度" in err_msg):
             status = "rpd_exhausted"
-        elif "超时" in err_msg or "timeout" in low_err or "安全耗时上限" in err_msg:
+        elif "超时" in err_msg or "timeout" in low_err or "安全耗时上限" in err_msg or "剩余预算不足" in err_msg:
             status = "timeout"
         else:
             status = "error"
         print(
-            f"[hydrogen-judge] {filename}: status={status} elapsed={elapsed:.1f}s timeout={req_timeout}s err={err_msg[:160]}",
+            f"[hydrogen-judge] {filename}: status={status} elapsed={elapsed:.1f}s tried={' ; '.join(tried_log)[:240]}",
             flush=True,
         )
         return 0, status, err_msg
@@ -3179,6 +3255,8 @@ def _run_hydrogen_conflict_judge(
         roles = sheet_roles.get(s_i) or {}
         if roles.get("model_col") == c_i and _is_series_or_header_model(val):
             continue
+        if roles.get("cap_col") == c_i and len(list(_RAM_ROM_PAIR_RE.finditer(val))) >= 2:
+            continue
         sh = raw_sheets[s_i]
         rows = sh.get("rows") or []
         if 0 <= r_i < len(rows) and 0 <= c_i < len(rows[r_i]):
@@ -3196,10 +3274,10 @@ def _run_hydrogen_conflict_judge(
 
     status = "fixed" if fixed_count > 0 else "no_change"
     print(
-        f"[hydrogen-judge] {filename}: status={status} fixed={fixed_count}/{len(selected_pos)} elapsed={elapsed:.1f}s",
+        f"[hydrogen-judge] {filename}: model={judge_model_used} status={status} fixed={fixed_count}/{len(selected_pos)} elapsed={elapsed:.1f}s",
         flush=True,
     )
-    return fixed_count, status, ""
+    return fixed_count, status, f"model={judge_model_used}"
 
 
 def judge_slice_conflicts_with_hydrogen(
