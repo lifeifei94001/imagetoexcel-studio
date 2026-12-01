@@ -58,13 +58,8 @@ export interface RecentBatchArchive {
 
 const DB_NAME = "i2e_resumable_batch_db_v1";
 const STORE_NAME = "checkpoints";
-const ACTIVE_KEY = "active_batch"; // 兼容旧版整包记录读取与清理
-const ACTIVE_META_KEY = "active_batch_meta"; // 轻量级进度/切片元数据（每次仅写几 KB）
-const ACTIVE_FILES_KEY = "active_batch_files"; // 原图二进制 Blob 数组（仅开跑/恢复时写入 1 次）
+const ACTIVE_KEY = "active_batch";
 const LAST_ARCHIVE_KEY = "last_completed_batch";
-
-type BatchCheckpointMetaRecord = Omit<BatchCheckpointRecord, "files">;
-let checkpointWriteChain: Promise<boolean> = Promise.resolve(true);
 
 function openCheckpointDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") {
@@ -87,81 +82,35 @@ function openCheckpointDb(): Promise<IDBDatabase | null> {
   });
 }
 
-function buildMetaOnly(record: BatchCheckpointRecord): BatchCheckpointMetaRecord {
-  return {
-    version: record.version,
-    jobUid: record.jobUid,
-    title: record.title,
-    createdAt: record.createdAt,
-    updatedAt: Date.now(),
-    stoppedByUser: record.stoppedByUser,
-    settings: record.settings,
-    itemStatuses: [...record.itemStatuses],
-    itemMessages: [...record.itemMessages],
-    itemQuoteTitles: [...record.itemQuoteTitles],
-    sliceProgress: { ...record.sliceProgress },
-  };
-}
-
-/** 持久化完整批处理断点（原图 Blob + 轻量元数据分开存键，仅在开跑或恢复时写 1 次原图）。 */
-export function saveBatchCheckpoint(record: BatchCheckpointRecord): Promise<boolean> {
-  const run = async (): Promise<boolean> => {
-    const db = await openCheckpointDb();
-    if (!db) return false;
-    return new Promise((resolve) => {
-      try {
-        const tx = db.transaction(STORE_NAME, "readwrite");
-        const store = tx.objectStore(STORE_NAME);
-        store.put(record.files, ACTIVE_FILES_KEY);
-        store.put(buildMetaOnly(record), ACTIVE_META_KEY);
-        store.delete(ACTIVE_KEY);
-        tx.oncomplete = () => {
-          db.close();
-          resolve(true);
-        };
-        tx.onerror = () => {
-          db.close();
-          resolve(false);
-        };
-      } catch {
+/** 持久化当前批处理断点（含原图二进制 Blob 与切片级进度）到浏览器 IndexedDB。 */
+export async function saveBatchCheckpoint(record: BatchCheckpointRecord): Promise<boolean> {
+  const db = await openCheckpointDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      const store = tx.objectStore(STORE_NAME);
+      const safeRecord: BatchCheckpointRecord = {
+        ...record,
+        updatedAt: Date.now(),
+      };
+      store.put(safeRecord, ACTIVE_KEY);
+      tx.oncomplete = () => {
+        db.close();
+        resolve(true);
+      };
+      tx.onerror = () => {
         db.close();
         resolve(false);
-      }
-    });
-  };
-  checkpointWriteChain = checkpointWriteChain.then(run, run);
-  return checkpointWriteChain;
+      };
+    } catch {
+      db.close();
+      resolve(false);
+    }
+  });
 }
 
-/** 仅持久化轻量断点进度/切片 JSON（不重写几十 MB 原图 Blob，耗时 <2ms，彻底消除切片落盘卡顿）。 */
-export function saveBatchCheckpointMeta(record: BatchCheckpointRecord): Promise<boolean> {
-  const run = async (): Promise<boolean> => {
-    const db = await openCheckpointDb();
-    if (!db) return false;
-    return new Promise((resolve) => {
-      try {
-        const tx = db.transaction(STORE_NAME, "readwrite");
-        const store = tx.objectStore(STORE_NAME);
-        store.put(buildMetaOnly(record), ACTIVE_META_KEY);
-        tx.oncomplete = () => {
-          db.close();
-          resolve(true);
-        };
-        tx.onerror = () => {
-          db.close();
-          resolve(false);
-        };
-      } catch {
-        db.close();
-        resolve(false);
-      }
-    });
-  };
-  checkpointWriteChain = checkpointWriteChain.then(run, run);
-  return checkpointWriteChain;
-}
-
-/** 读取未完成的批处理断点记录（优先读取分键新版，自动兼容旧版整包记录）。 */
+/** 读取未完成的批处理断点记录；若无记录或已全部完成返回 null。 */
 export async function loadBatchCheckpoint(): Promise<BatchCheckpointRecord | null> {
   const db = await openCheckpointDb();
   if (!db) return null;
@@ -169,25 +118,17 @@ export async function loadBatchCheckpoint(): Promise<BatchCheckpointRecord | nul
     try {
       const tx = db.transaction(STORE_NAME, "readonly");
       const store = tx.objectStore(STORE_NAME);
-      const reqMeta = store.get(ACTIVE_META_KEY);
-      const reqFiles = store.get(ACTIVE_FILES_KEY);
-      const reqLegacy = store.get(ACTIVE_KEY);
-      tx.oncomplete = () => {
+      const req = store.get(ACTIVE_KEY);
+      req.onsuccess = () => {
         db.close();
-        const meta = reqMeta.result as BatchCheckpointMetaRecord | undefined;
-        const files = reqFiles.result as CheckpointFileEntry[] | undefined;
-        if (meta && meta.version === 1 && Array.isArray(files) && files.length > 0) {
-          resolve({ ...meta, files });
+        const data = req.result as BatchCheckpointRecord | undefined;
+        if (!data || data.version !== 1 || !Array.isArray(data.files) || data.files.length === 0) {
+          resolve(null);
           return;
         }
-        const legacy = reqLegacy.result as BatchCheckpointRecord | undefined;
-        if (legacy && legacy.version === 1 && Array.isArray(legacy.files) && legacy.files.length > 0) {
-          resolve(legacy);
-          return;
-        }
-        resolve(null);
+        resolve(data);
       };
-      tx.onerror = () => {
+      req.onerror = () => {
         db.close();
         resolve(null);
       };
@@ -200,16 +141,12 @@ export async function loadBatchCheckpoint(): Promise<BatchCheckpointRecord | nul
 
 /** 彻底清理本地断点缓存（任务全部完成或用户点击作废时调用）。 */
 export async function clearBatchCheckpoint(): Promise<void> {
-  await checkpointWriteChain.catch(() => {});
   const db = await openCheckpointDb();
   if (!db) return;
   await new Promise<void>((resolve) => {
     try {
       const tx = db.transaction(STORE_NAME, "readwrite");
-      const store = tx.objectStore(STORE_NAME);
-      store.delete(ACTIVE_META_KEY);
-      store.delete(ACTIVE_FILES_KEY);
-      store.delete(ACTIVE_KEY);
+      tx.objectStore(STORE_NAME).delete(ACTIVE_KEY);
       tx.oncomplete = () => {
         db.close();
         resolve();

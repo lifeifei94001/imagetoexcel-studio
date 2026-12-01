@@ -316,18 +316,7 @@ export function extractApiError(err: unknown): string {
     ) {
       return `模型通道临时限流或网关超时 (HTTP ${status || 502})，可稍等片刻后点「仅重试失败图片」补跑`;
     }
-    if (err.code === "ECONNABORTED") {
-      const reqUrl = String(err.config?.url || "");
-      const isOcrRoute =
-        reqUrl.includes("/extract-slice") ||
-        reqUrl.includes("/process-item") ||
-        reqUrl.includes("/judge-conflicts") ||
-        reqUrl === "/extract";
-      if (isOcrRoute) {
-        return "单段识别请求超时，请点击「重试失败图片」补跑或切单模型";
-      }
-      return "服务端或云端数据库响应超时，请稍后重试（若持续超时请检查 Turso 数据库状态）";
-    }
+    if (err.code === "ECONNABORTED") return "单段识别超过 65 秒超时，请点击「重试失败图片」补跑或切单模型";
     return err.message || "网络请求失败";
   }
   return err instanceof Error ? err.message : "发生未知异常";
@@ -356,12 +345,12 @@ function triggerBlobDownload(blob: Blob, fallbackName: string, contentDispositio
 }
 
 export async function fetchAuthStatus(): Promise<AuthStatus> {
-  const { data } = await http.get<AuthStatus>("/auth/status", { timeout: 10000 });
+  const { data } = await http.get<AuthStatus>("/auth/status");
   return data;
 }
 
 export async function loginWithPassword(username: string, password: string): Promise<LoginResponse> {
-  const { data } = await http.post<LoginResponse>("/auth/login", { username, password }, { timeout: 15000 });
+  const { data } = await http.post<LoginResponse>("/auth/login", { username, password });
   setStoredAuthToken(data.access_token);
   return data;
 }
@@ -377,12 +366,12 @@ export async function fetchHealth() {
     model?: string;
     b2_configured?: boolean;
     b2_bucket?: string;
-  }>("/health", { timeout: 8000 });
+  }>("/health");
   return data;
 }
 
 export async function fetchQuota(): Promise<QuotaInfo> {
-  const { data } = await http.get<QuotaInfo>("/quota", { timeout: 35000 });
+  const { data } = await http.get<QuotaInfo>("/quota");
   return data;
 }
 
@@ -472,37 +461,28 @@ export async function createBatchJob(params: {
   totalItems: number;
   clientId?: string;
 }): Promise<BatchJob> {
-  const { data } = await http.post<BatchJob>(
-    "/jobs",
-    {
-      title: params.title,
-      mode: params.mode,
-      output_mode: params.outputMode,
-      merge_per_image: params.mergePerImage,
-      total_items: params.totalItems,
-      client_id: params.clientId || getClientSessionId(),
-    },
-    { timeout: 45000 }
-  );
+  const { data } = await http.post<BatchJob>("/jobs", {
+    title: params.title,
+    mode: params.mode,
+    output_mode: params.outputMode,
+    merge_per_image: params.mergePerImage,
+    total_items: params.totalItems,
+    client_id: params.clientId || getClientSessionId(),
+  });
   return data;
 }
 
 export async function fetchActiveJobs(clientId?: string): Promise<ActiveJobsResponse> {
   const { data } = await http.get<ActiveJobsResponse>("/jobs/active", {
     params: { client_id: clientId || getClientSessionId() },
-    timeout: 18000,
   });
   return data;
 }
 
 export async function sendJobHeartbeat(jobUid: string, clientId?: string): Promise<void> {
-  await http.post(
-    `/jobs/${jobUid}/heartbeat`,
-    {
-      client_id: clientId || getClientSessionId(),
-    },
-    { timeout: 18000 }
-  );
+  await http.post(`/jobs/${jobUid}/heartbeat`, {
+    client_id: clientId || getClientSessionId(),
+  });
 }
 
 export async function resumeBatchJob(
@@ -515,13 +495,9 @@ export async function resumeBatchJob(
   completed_indices: number[];
   completed_meta: Record<string, { quote_title: string; row_count: number; warning_count: number }>;
 }> {
-  const { data } = await http.post(
-    `/jobs/${jobUid}/resume`,
-    {
-      client_id: clientId || getClientSessionId(),
-    },
-    { timeout: 45000 }
-  );
+  const { data } = await http.post(`/jobs/${jobUid}/resume`, {
+    client_id: clientId || getClientSessionId(),
+  });
   return data;
 }
 

@@ -553,7 +553,7 @@
                     ? 'pill-gold'
                     : extracting
                     ? 'pill-sky'
-                    : (failedCount > 0 || unfinishedCount > 0)
+                    : (failedCount > 0 || (stoppedByUser && unfinishedCount > 0))
                     ? 'pill-gold'
                     : 'pill-emerald'
                 "
@@ -569,8 +569,6 @@
                     ? `已手动停止 · 完成 ${completedCount} / ${progressItems.length}`
                     : failedCount > 0
                     ? `已完成 ${completedCount} / ${progressItems.length}（${failedCount} 份失败）`
-                    : unfinishedCount > 0
-                    ? `任务中断未完成 · 完成 ${completedCount} / ${progressItems.length}（尚余 ${unfinishedCount} 份待处理）`
                     : `全部完成 ${completedCount} / ${progressItems.length}`
                 }}
               </span>
@@ -587,7 +585,7 @@
                 {{ stopRequested ? "正在停止..." : "停止任务" }}
               </el-button>
               <el-button
-                v-if="!extracting && unfinishedCount > 0 && pendingCheckpoint"
+                v-if="!extracting && stoppedByUser && unfinishedCount > 0 && lastBatchJobUid && lastBatchSnapshot.length > 0"
                 size="small"
                 type="primary"
                 @click="resumeFromCheckpoint"
@@ -595,7 +593,7 @@
                 继续接着跑剩余 {{ unfinishedCount }} 份
               </el-button>
               <el-button
-                v-else-if="!extracting && failedCount > 0 && lastBatchJobUid && lastBatchSnapshot.length > 0"
+                v-if="!extracting && !stoppedByUser && failedCount > 0 && lastBatchJobUid && lastBatchSnapshot.length > 0"
                 size="small"
                 type="warning"
                 @click="retryFailedItems"
@@ -603,15 +601,7 @@
                 仅重试失败图片 ({{ failedCount }} 份)
               </el-button>
               <el-button
-                v-else-if="!extracting && unfinishedCount > 0 && queue.length > 0"
-                size="small"
-                type="primary"
-                @click="startBatchExtraction"
-              >
-                重新开始提取
-              </el-button>
-              <el-button
-                v-if="!extracting && unfinishedCount > 0 && pendingCheckpoint"
+                v-if="!extracting && (stoppedByUser || failedCount > 0) && pendingCheckpoint"
                 size="small"
                 type="danger"
                 plain
@@ -632,7 +622,7 @@
 
           <el-progress
             :percentage="progressPercent"
-            :status="extracting ? undefined : (allDoneSuccessfully ? 'success' : 'warning')"
+            :status="extracting ? undefined : (failedCount > 0 ? 'warning' : 'success')"
             :stroke-width="10"
             style="margin-bottom: 12px"
           />
@@ -1021,7 +1011,6 @@ import {
   loadBatchCheckpoint,
   loadRecentBatchArchive,
   saveBatchCheckpoint,
-  saveBatchCheckpointMeta,
   saveRecentBatchArchive,
   summarizeCheckpoint,
   type BatchCheckpointRecord,
@@ -1307,9 +1296,6 @@ const previewMap = computed<Record<string, string>>(() => {
 
 const completedCount = computed(() => progressItems.value.filter((i) => i.status === "completed").length);
 const unfinishedCount = computed(() => progressItems.value.filter((i) => i.status !== "completed").length);
-const allDoneSuccessfully = computed(
-  () => progressItems.value.length > 0 && completedCount.value === progressItems.value.length
-);
 const doneCount = computed(
   () => progressItems.value.filter((i) => i.status === "completed" || i.status === "failed").length
 );
@@ -1344,20 +1330,13 @@ useEventListener(document, "visibilitychange", () => {
   }
 });
 
-let activeJobsCheckInFlight = false;
-let heartbeatInFlight = false;
-
 async function checkOtherActiveJobs() {
   if (authRequired.value && !authenticated.value) return;
-  if (activeJobsCheckInFlight) return;
-  activeJobsCheckInFlight = true;
   try {
     const res = await fetchActiveJobs(clientSessionId);
     otherActiveJobs.value = res.other_active_jobs || [];
   } catch {
     // 静默忽略轮询偶发波动
-  } finally {
-    activeJobsCheckInFlight = false;
   }
 }
 
@@ -1397,7 +1376,7 @@ function startActiveJobsPolling() {
     if (document.visibilityState === "visible" && !extracting.value) {
       checkOtherActiveJobs();
     }
-  }, 30000);
+  }, 15000);
 }
 
 function stopActiveJobsPolling() {
@@ -1683,7 +1662,7 @@ function buildRecentArchiveFromSnapshot(params: {
   };
 }
 
-async function persistActiveCheckpoint(stoppedFlag?: boolean, includeFiles = false) {
+async function persistActiveCheckpoint(stoppedFlag?: boolean) {
   if (!activeCheckpointRef) return;
   activeCheckpointRef.itemStatuses = progressItems.value.map((p) => p.status);
   activeCheckpointRef.itemMessages = progressItems.value.map((p) => p.message);
@@ -1692,11 +1671,7 @@ async function persistActiveCheckpoint(stoppedFlag?: boolean, includeFiles = fal
     activeCheckpointRef.stoppedByUser = stoppedFlag;
   }
   activeCheckpointRef.updatedAt = Date.now();
-  if (includeFiles) {
-    await saveBatchCheckpoint(activeCheckpointRef);
-  } else {
-    await saveBatchCheckpointMeta(activeCheckpointRef);
-  }
+  await saveBatchCheckpoint(activeCheckpointRef);
   pendingCheckpoint.value = {
     ...activeCheckpointRef,
     itemStatuses: [...activeCheckpointRef.itemStatuses],
@@ -2190,16 +2165,9 @@ async function executeManagedBatchRun(params: {
   activeKeepAlive = await acquireBatchKeepAlive();
 
   stopHeartbeat();
-  heartbeatInFlight = false;
   heartbeatTimer = window.setInterval(() => {
-    if (heartbeatInFlight) return;
-    heartbeatInFlight = true;
-    sendJobHeartbeat(jobUid, clientSessionId)
-      .catch(() => {})
-      .finally(() => {
-        heartbeatInFlight = false;
-      });
-  }, 25000);
+    sendJobHeartbeat(jobUid, clientSessionId).catch(() => {});
+  }, 20000);
 
   try {
     await runBatchIndices(jobUid, snapshot, collected, targetIndices, signal);
@@ -2303,97 +2271,68 @@ async function executeManagedBatchRun(params: {
 async function startBatchExtraction() {
   if (queue.value.length === 0 || extracting.value) return;
 
-  // 开跑前先锁定运行态防止重复双击，并给多机检测短超时不阻断正常启动
-  extracting.value = true;
-  let handedOffToRunner = false;
+  // 开跑前实时检测另一台设备是否正在执行任务（软提醒 + 二次确认，防撞车限流）
   try {
-    try {
-      const activeInfo = await fetchActiveJobs(clientSessionId);
-      otherActiveJobs.value = activeInfo.other_active_jobs || [];
-      if (activeInfo.has_other_active && activeInfo.other_active_jobs.length > 0) {
-        const running = activeInfo.other_active_jobs[0];
-        try {
-          await ElMessageBox.confirm(
-            `检测到另一台设备正在处理「${running.title}」（当前进度 ${running.completed_items}/${running.total_items}，已运行 ${formatElapsed(running.elapsed_seconds)}）。同时运行容易触发模型并发限流，建议稍等片刻再开始。`,
-            "另一台设备正在运行中",
-            {
-              confirmButtonText: "仍然立即开始",
-              cancelButtonText: "先等一下",
-              type: "warning",
-            }
-          );
-        } catch {
-          return;
-        }
+    const activeInfo = await fetchActiveJobs(clientSessionId);
+    otherActiveJobs.value = activeInfo.other_active_jobs || [];
+    if (activeInfo.has_other_active && activeInfo.other_active_jobs.length > 0) {
+      const running = activeInfo.other_active_jobs[0];
+      try {
+        await ElMessageBox.confirm(
+          `检测到另一台设备正在处理「${running.title}」（当前进度 ${running.completed_items}/${running.total_items}，已运行 ${formatElapsed(running.elapsed_seconds)}）。同时运行容易触发模型并发限流，建议稍等片刻再开始。`,
+          "另一台设备正在运行中",
+          {
+            confirmButtonText: "仍然立即开始",
+            cancelButtonText: "先等一下",
+            type: "warning",
+          }
+        );
+      } catch {
+        return;
       }
-    } catch {
-      // 忽略检测网络抖动，不阻断正常使用
     }
+  } catch {
+    // 忽略检测网络抖动，不阻断正常使用
+  }
 
-    const snapshot = [...queue.value];
-    const collected: Array<QuotationGroup | null> = new Array(snapshot.length).fill(null);
-    lastBatchSnapshot.value = snapshot;
-    lastBatchCollected.value = collected;
-    lastBatchJobUid.value = "";
-    stoppedByUser.value = false;
+  const snapshot = [...queue.value];
+  const collected: Array<QuotationGroup | null> = new Array(snapshot.length).fill(null);
+  lastBatchSnapshot.value = snapshot;
+  lastBatchCollected.value = collected;
+  lastBatchJobUid.value = "";
+  stoppedByUser.value = false;
 
-    progressItems.value = snapshot.map((q) => ({
-      id: q.id,
-      filename: q.file.name,
-      quoteTitle: "",
-      status: "pending",
-      message: "正在云端创建批处理任务...",
-    }));
+  progressItems.value = snapshot.map((q) => ({
+    id: q.id,
+    filename: q.file.name,
+    quoteTitle: "",
+    status: "pending",
+    message: "等待分片调度...",
+  }));
 
+  try {
     const batchTitle =
       snapshot.length === 1
         ? snapshot[0].file.name.replace(/\.[^.]+$/, "")
         : `批量表格_${snapshot.length}份`;
 
-    // 创建云端任务遇偶发 5xx/超时自动短暂重试 1 次，避免一闪报错直接卡死
-    let createdJob: BatchJob | null = null;
-    let createErr: unknown = null;
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      try {
-        createdJob = await createBatchJob({
-          title: batchTitle,
-          mode: mode.value,
-          outputMode: outputMode.value,
-          mergePerImage: mergePerImage.value,
-          totalItems: snapshot.length,
-          clientId: clientSessionId,
-        });
-        break;
-      } catch (err) {
-        createErr = err;
-        if (attempt < 2 && !isFatalNonRetryableError(err)) {
-          progressItems.value.forEach((p) => {
-            p.message = "云端任务创建波动，1.2 秒后自动重试...";
-          });
-          await sleep(1200);
-        }
-      }
-    }
-    if (!createdJob) {
-      // 创建失败时干净回滚进度面板，杜绝残留「全部完成 0/N」与僵死排队卡片！
-      progressItems.value = [];
-      lastBatchSnapshot.value = [];
-      lastBatchCollected.value = [];
-      throw createErr || new Error("创建云端批处理任务失败，请稍后重试");
-    }
-
+    const createdJob = await createBatchJob({
+      title: batchTitle,
+      mode: mode.value,
+      outputMode: outputMode.value,
+      mergePerImage: mergePerImage.value,
+      totalItems: snapshot.length,
+      clientId: clientSessionId,
+    });
     lastBatchJobUid.value = createdJob.job_uid;
     activeEditorJobUid.value = createdJob.job_uid;
-    progressItems.value.forEach((p) => {
-      p.message = "等待分片调度...";
-    });
 
     // 新一批开跑即自动替换清理上一批原图缓存，保证本地永远最多仅占用最近 1 批空间
     await clearRecentBatchArchive();
     recentBatchArchive.value = null;
     revokeArchivePreviewUrls();
 
-    // 仅在开跑时将原图 Blob 落盘 1 次至独立键，后续每段切片只更新几 KB 轻量元数据！
+    // 立即将全部原图与任务配置落盘至 IndexedDB，确保任何中断/休眠/刷新均可一键续跑！
     activeCheckpointRef = {
       version: 1,
       jobUid: createdJob.job_uid,
@@ -2425,10 +2364,9 @@ async function startBatchExtraction() {
       itemQuoteTitles: progressItems.value.map((p) => p.quoteTitle),
       sliceProgress: {},
     };
-    await persistActiveCheckpoint(false, true);
+    await persistActiveCheckpoint(false);
 
     const allIndices = snapshot.map((_, i) => i);
-    handedOffToRunner = true;
     await executeManagedBatchRun({
       jobUid: createdJob.job_uid,
       snapshot,
@@ -2438,10 +2376,6 @@ async function startBatchExtraction() {
     });
   } catch (err) {
     ElMessage.error(extractApiError(err));
-  } finally {
-    if (!handedOffToRunner) {
-      extracting.value = false;
-    }
   }
 }
 
@@ -2453,178 +2387,146 @@ async function resumeFromCheckpoint() {
     return;
   }
 
-  extracting.value = true;
-  let handedOffToRunner = false;
-  try {
-    // 还原任务配置与原图队列
-    mode.value = cp.settings.mode;
-    docType.value = cp.settings.docType;
-    outputMode.value = cp.settings.outputMode;
-    mergePerImage.value = cp.settings.mergePerImage;
-    pricesOnly.value = cp.settings.pricesOnly;
-    dualVerify.value = cp.settings.dualVerify;
-    hydrogenJudge.value = cp.settings.hydrogenJudge ?? true;
-    modelTier.value = cp.settings.modelTier;
-    forceDemo.value = cp.settings.forceDemo;
-    customHint.value = cp.settings.customHint;
+  // 还原任务配置与原图队列
+  mode.value = cp.settings.mode;
+  docType.value = cp.settings.docType;
+  outputMode.value = cp.settings.outputMode;
+  mergePerImage.value = cp.settings.mergePerImage;
+  pricesOnly.value = cp.settings.pricesOnly;
+  dualVerify.value = cp.settings.dualVerify;
+  hydrogenJudge.value = cp.settings.hydrogenJudge ?? true;
+  modelTier.value = cp.settings.modelTier;
+  forceDemo.value = cp.settings.forceDemo;
+  customHint.value = cp.settings.customHint;
 
-    const restoredSnapshot: QueuedImage[] = cp.files.map((entry, idx) => {
-      const existing = lastBatchSnapshot.value[idx];
-      if (existing && existing.id === entry.id) {
-        return existing;
-      }
-      const f = checkpointEntryToFile(entry);
-      return {
-        id: entry.id,
-        file: f,
-        previewUrl: URL.createObjectURL(f),
-      };
-    });
-
-    const collected: Array<QuotationGroup | null> = new Array(restoredSnapshot.length).fill(null);
-    // 优先复用当前内存里已有的已完成表格
-    for (let i = 0; i < restoredSnapshot.length; i++) {
-      if (lastBatchCollected.value[i]) {
-        collected[i] = lastBatchCollected.value[i];
-      }
+  const restoredSnapshot: QueuedImage[] = cp.files.map((entry, idx) => {
+    const existing = lastBatchSnapshot.value[idx];
+    if (existing && existing.id === entry.id) {
+      return existing;
     }
-
-    progressItems.value = restoredSnapshot.map((q, idx) => ({
-      id: q.id,
-      filename: q.file.name,
-      quoteTitle: cp.itemQuoteTitles[idx] || "",
-      status: cp.itemStatuses[idx] === "completed" ? "completed" : "pending",
-      message: cp.itemStatuses[idx] === "completed" ? (cp.itemMessages[idx] || "已完成 · 已存 B2") : "正在同步云端断点状态...",
-    }));
-
-    let activeJobUid = cp.jobUid;
-    try {
-      // 与云端批次对齐（遇偶发 5xx/超时自动重试 1 次）：确认服务端已实际落盘的 completed_indices
-      let resumedInfo: Awaited<ReturnType<typeof resumeBatchJob>> | null = null;
-      let resumeErr: unknown = null;
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        try {
-          resumedInfo = await resumeBatchJob(cp.jobUid, clientSessionId);
-          break;
-        } catch (err) {
-          resumeErr = err;
-          if (axios.isAxiosError(err) && err.response?.status === 404) {
-            throw err;
-          }
-          if (attempt < 2) {
-            await sleep(1200);
-          }
-        }
-      }
-      if (!resumedInfo) {
-        throw resumeErr || new Error("恢复云端断点状态失败");
-      }
-      for (const doneIdx of resumedInfo.completed_indices || []) {
-        if (doneIdx >= 0 && doneIdx < progressItems.value.length) {
-          progressItems.value[doneIdx].status = "completed";
-          const meta = resumedInfo.completed_meta?.[String(doneIdx)];
-          if (meta?.quote_title) {
-            progressItems.value[doneIdx].quoteTitle = meta.quote_title;
-          }
-          progressItems.value[doneIdx].message = meta
-            ? `已完成 (${meta.row_count} 行 · 已存 B2)`
-            : "已完成 · 已存 B2";
-        }
-      }
-      // 若内存缺少已完成表格，顺便从云端载回以便跑完后编辑器展示完整列表
-      const hasLoadedInMem = collected.some((c) => c !== null);
-      if ((resumedInfo.completed_indices || []).length > 0 && !hasLoadedInMem) {
-        try {
-          const loaded = await loadJobIntoEditor(cp.jobUid);
-          const byName = new Map<string, QuotationGroup>();
-          for (const qg of loaded.quotations || []) {
-            byName.set(qg.source_filename, qg);
-          }
-          for (let i = 0; i < restoredSnapshot.length; i++) {
-            const hit = byName.get(restoredSnapshot[i].file.name);
-            if (hit) collected[i] = hit;
-          }
-          quotations.value = collected.filter((x): x is QuotationGroup => x !== null);
-        } catch {
-          // 即使回载失败，也不阻断剩余图片的续跑与最终 B2 打包
-        }
-      }
-    } catch (err) {
-      // 若原云端批次已被用户在转换记录里删除，自动建新批次跑剩余图片
-      if (axios.isAxiosError(err) && err.response?.status === 404) {
-        const remCount = progressItems.value.filter((p) => p.status !== "completed").length;
-        const newJob = await createBatchJob({
-          title: `${cp.title}_续跑`,
-          mode: mode.value,
-          outputMode: outputMode.value,
-          mergePerImage: mergePerImage.value,
-          totalItems: Math.max(1, remCount),
-          clientId: clientSessionId,
-        });
-        activeJobUid = newJob.job_uid;
-        cp.jobUid = activeJobUid;
-      } else {
-        // 恢复失败时清理临时进度卡片但保留顶部本地断点横幅，方便随时再次一键续跑
-        progressItems.value = [];
-        ElMessage.error(extractApiError(err));
-        return;
-      }
-    }
-
-    const remainingIndices: number[] = [];
-    for (let i = 0; i < progressItems.value.length; i++) {
-      if (progressItems.value[i].status !== "completed") {
-        progressItems.value[i].message = "等待从断点续跑...";
-        remainingIndices.push(i);
-      }
-    }
-
-    lastBatchJobUid.value = activeJobUid;
-    activeEditorJobUid.value = activeJobUid;
-    lastBatchSnapshot.value = restoredSnapshot;
-    lastBatchCollected.value = collected;
-    activeCheckpointRef = {
-      ...cp,
-      jobUid: activeJobUid,
-      stoppedByUser: false,
+    const f = checkpointEntryToFile(entry);
+    return {
+      id: entry.id,
+      file: f,
+      previewUrl: URL.createObjectURL(f),
     };
-    await persistActiveCheckpoint(false, true);
+  });
 
-    if (remainingIndices.length === 0) {
-      await finalizeJobWithRetry(activeJobUid);
-      const archive = buildRecentArchiveFromSnapshot({
-        jobUid: activeJobUid,
-        title: cp.title,
-        snapshot: restoredSnapshot,
-        quoteTitles: progressItems.value.map((p, i) => p.quoteTitle || collected[i]?.quote_title || p.filename),
-        createdAt: cp.createdAt,
-      });
-      await saveRecentBatchArchive(archive);
-      recentBatchArchive.value = archive;
-      await clearBatchCheckpoint();
-      activeCheckpointRef = null;
-      pendingCheckpoint.value = null;
-      rebuildArchivePreviewUrls();
-      ElMessage.success("断点任务中的所有图片均已完成并归档至 B2！");
-      return;
-    }
-
-    ElMessage.success(`已从断点恢复，继续处理剩余 ${remainingIndices.length} 份表格...`);
-    handedOffToRunner = true;
-    await executeManagedBatchRun({
-      jobUid: activeJobUid,
-      snapshot: restoredSnapshot,
-      collected,
-      targetIndices: remainingIndices,
-      enableAutoRescue: true,
-    });
-  } catch (err) {
-    ElMessage.error(extractApiError(err));
-  } finally {
-    if (!handedOffToRunner) {
-      extracting.value = false;
+  const collected: Array<QuotationGroup | null> = new Array(restoredSnapshot.length).fill(null);
+  // 优先复用当前内存里已有的已完成表格
+  for (let i = 0; i < restoredSnapshot.length; i++) {
+    if (lastBatchCollected.value[i]) {
+      collected[i] = lastBatchCollected.value[i];
     }
   }
+
+  progressItems.value = restoredSnapshot.map((q, idx) => ({
+    id: q.id,
+    filename: q.file.name,
+    quoteTitle: cp.itemQuoteTitles[idx] || "",
+    status: cp.itemStatuses[idx] === "completed" ? "completed" : "pending",
+    message: cp.itemStatuses[idx] === "completed" ? (cp.itemMessages[idx] || "已完成 · 已存 B2") : "等待从断点续跑...",
+  }));
+
+  let activeJobUid = cp.jobUid;
+  try {
+    // 与云端批次对齐：确认服务端已实际落盘的 completed_indices，避免重复消耗 API
+    const resumedInfo = await resumeBatchJob(cp.jobUid, clientSessionId);
+    for (const doneIdx of resumedInfo.completed_indices || []) {
+      if (doneIdx >= 0 && doneIdx < progressItems.value.length) {
+        progressItems.value[doneIdx].status = "completed";
+        const meta = resumedInfo.completed_meta?.[String(doneIdx)];
+        if (meta?.quote_title) {
+          progressItems.value[doneIdx].quoteTitle = meta.quote_title;
+        }
+        progressItems.value[doneIdx].message = meta
+          ? `已完成 (${meta.row_count} 行 · 已存 B2)`
+          : "已完成 · 已存 B2";
+      }
+    }
+    // 若内存缺少已完成表格，顺便从云端载回以便跑完后编辑器展示完整列表
+    const hasLoadedInMem = collected.some((c) => c !== null);
+    if ((resumedInfo.completed_indices || []).length > 0 && !hasLoadedInMem) {
+      try {
+        const loaded = await loadJobIntoEditor(cp.jobUid);
+        const byName = new Map<string, QuotationGroup>();
+        for (const qg of loaded.quotations || []) {
+          byName.set(qg.source_filename, qg);
+        }
+        for (let i = 0; i < restoredSnapshot.length; i++) {
+          const hit = byName.get(restoredSnapshot[i].file.name);
+          if (hit) collected[i] = hit;
+        }
+        quotations.value = collected.filter((x): x is QuotationGroup => x !== null);
+      } catch {
+        // 即使回载失败，也不阻断剩余图片的续跑与最终 B2 打包
+      }
+    }
+  } catch (err) {
+    // 若原云端批次已被用户在转换记录里删除，自动建新批次跑剩余图片
+    if (axios.isAxiosError(err) && err.response?.status === 404) {
+      const remCount = progressItems.value.filter((p) => p.status !== "completed").length;
+      const newJob = await createBatchJob({
+        title: `${cp.title}_续跑`,
+        mode: mode.value,
+        outputMode: outputMode.value,
+        mergePerImage: mergePerImage.value,
+        totalItems: remCount,
+        clientId: clientSessionId,
+      });
+      activeJobUid = newJob.job_uid;
+      cp.jobUid = activeJobUid;
+    } else {
+      ElMessage.error(extractApiError(err));
+      return;
+    }
+  }
+
+  const remainingIndices: number[] = [];
+  for (let i = 0; i < progressItems.value.length; i++) {
+    if (progressItems.value[i].status !== "completed") {
+      remainingIndices.push(i);
+    }
+  }
+
+  lastBatchJobUid.value = activeJobUid;
+  activeEditorJobUid.value = activeJobUid;
+  lastBatchSnapshot.value = restoredSnapshot;
+  lastBatchCollected.value = collected;
+  activeCheckpointRef = {
+    ...cp,
+    jobUid: activeJobUid,
+    stoppedByUser: false,
+  };
+  await persistActiveCheckpoint(false);
+
+  if (remainingIndices.length === 0) {
+    await finalizeJobWithRetry(activeJobUid);
+    const archive = buildRecentArchiveFromSnapshot({
+      jobUid: activeJobUid,
+      title: cp.title,
+      snapshot: restoredSnapshot,
+      quoteTitles: progressItems.value.map((p, i) => p.quoteTitle || collected[i]?.quote_title || p.filename),
+      createdAt: cp.createdAt,
+    });
+    await saveRecentBatchArchive(archive);
+    recentBatchArchive.value = archive;
+    await clearBatchCheckpoint();
+    activeCheckpointRef = null;
+    pendingCheckpoint.value = null;
+    rebuildArchivePreviewUrls();
+    ElMessage.success("断点任务中的所有图片均已完成并归档至 B2！");
+    return;
+  }
+
+  ElMessage.success(`已从断点恢复，继续处理剩余 ${remainingIndices.length} 份表格...`);
+  await executeManagedBatchRun({
+    jobUid: activeJobUid,
+    snapshot: restoredSnapshot,
+    collected,
+    targetIndices: remainingIndices,
+    enableAutoRescue: true,
+  });
 }
 
 async function retryFailedItems() {
@@ -2831,16 +2733,9 @@ async function rerunSingleImage(params: { itemIndex: number; quoteIdx?: number }
   activeKeepAlive = await acquireBatchKeepAlive();
 
   stopHeartbeat();
-  heartbeatInFlight = false;
   heartbeatTimer = window.setInterval(() => {
-    if (heartbeatInFlight) return;
-    heartbeatInFlight = true;
-    sendJobHeartbeat(effectiveJobUid, clientSessionId)
-      .catch(() => {})
-      .finally(() => {
-        heartbeatInFlight = false;
-      });
-  }, 25000);
+    sendJobHeartbeat(effectiveJobUid, clientSessionId).catch(() => {});
+  }, 20000);
 
   try {
     await runBatchIndices(effectiveJobUid, snapshot, collected, [itemIndex], signal, {
@@ -3164,40 +3059,26 @@ async function loadWorkspaceBootstrap() {
     }
   }
 
-  // 1. 优先秒级载入本地 IndexedDB 断点与最近一批原图缓存（<10ms），绝不被慢网络接口卡死首屏！
-  await Promise.all([refreshPendingCheckpoint(), refreshRecentBatchArchive()]);
-
-  // 2. 后端健康与额度异步并行拉取且互不阻塞
-  void fetchHealth()
-    .then((health) => {
-      geminiConfigured.value = Boolean(health.gemini_configured);
-      b2Configured.value = Boolean(health.b2_configured);
-      if (health.model) activeModel.value = health.model;
-    })
-    .catch(() => {});
-
-  void fetchQuota()
-    .then((quota) => {
-      quotaRemaining.value = quota.remaining;
-      quotaLimit.value = quota.daily_limit;
-      quotaUsed.value = quota.used_count;
-      quotaUnlimited.value = Boolean(quota.unlimited || quota.daily_limit <= 0);
-      if (typeof quota.model_dict_count === "number") {
-        modelDictCount.value = quota.model_dict_count;
-      }
-      if (quota.gemini_configured !== undefined) {
-        geminiConfigured.value = Boolean(quota.gemini_configured);
-      }
-      if (quota.b2_configured !== undefined) {
-        b2Configured.value = Boolean(quota.b2_configured);
-      }
-      if (quota.model) activeModel.value = quota.model;
-    })
-    .catch(() => {});
+  try {
+    const [health, quota] = await Promise.all([fetchHealth(), fetchQuota()]);
+    geminiConfigured.value = Boolean(health.gemini_configured);
+    b2Configured.value = Boolean(health.b2_configured);
+    if (health.model) activeModel.value = health.model;
+    quotaRemaining.value = quota.remaining;
+    quotaLimit.value = quota.daily_limit;
+    quotaUsed.value = quota.used_count;
+    quotaUnlimited.value = Boolean(quota.unlimited || quota.daily_limit <= 0);
+    if (typeof quota.model_dict_count === "number") {
+      modelDictCount.value = quota.model_dict_count;
+    }
+  } catch {
+    // 后端未启动或未授权时保持界面可用
+  }
 
   if (activeTab.value === "history") {
     loadHistory();
   }
+  await Promise.all([refreshPendingCheckpoint(), refreshRecentBatchArchive()]);
 }
 
 function openQuotaDialog() {
