@@ -489,20 +489,34 @@ def _repair_shifted_headers_and_trim_dummies(
         if hdr_cap_col is not None and actual_cap_col is not None and actual_cap_col > hdr_cap_col:
             delta = actual_cap_col - hdr_cap_col
             if delta <= trailing_dummies:
-                # 根据漏掉列的数据内容智能命名（如 AST-W00 WIFI -> 小型号，行货/WIFI版 -> 版本）
-                inferred_names: List[str] = []
-                for offset in range(delta):
-                    col_idx = hdr_cap_col + offset
-                    col_vals = [r[col_idx] for r in sample_rows if col_idx < len(r) and r[col_idx]]
-                    has_code_like = any(re.search(r"[A-Za-z]{2,}[\-\s]?\w*\d+", v) for v in col_vals)
-                    has_ver_like = any(k in "".join(col_vals).upper() for k in ("WIFI", "插卡", "行货", "纳米", "柔光"))
-                    if has_code_like and not any(n == "小型号" for n in inferred_names):
-                        inferred_names.append("小型号")
-                    elif has_ver_like:
-                        inferred_names.append("版本")
-                    else:
-                        inferred_names.append("小型号" if offset == 0 else "规格")
-                headers = headers[:hdr_cap_col] + inferred_names + headers[hdr_cap_col : max_cols - delta]
+                # 若表头第 0 列本身已是「小型号/网络型号」且真实数据第 0 列为机型名、第 1 列为网码，
+                # 说明模型漏掉了最左侧「型号」表头而非中间「小型号」，应在最左侧插入「型号」避免生成重复 ['小型号', '小型号']
+                first_hdr_norm = _norm_header(headers[0]) if headers else ""
+                first_is_code_hdr = any(k in first_hdr_norm for k in ("小型号", "网络型号", "型号编码", "机器编码"))
+                if delta == 1 and hdr_cap_col == 1 and first_is_code_hdr:
+                    headers = ["型号"] + headers[: max_cols - 1]
+                else:
+                    # 根据漏掉列的数据内容智能命名（如 AST-W00 WIFI -> 小型号，行货/WIFI版 -> 版本）
+                    inferred_names: List[str] = []
+                    existing_before_cap = {_norm_header(h) for h in headers[:hdr_cap_col]}
+                    for offset in range(delta):
+                        col_idx = hdr_cap_col + offset
+                        col_vals = [r[col_idx] for r in sample_rows if col_idx < len(r) and r[col_idx]]
+                        has_code_like = any(re.search(r"[A-Za-z]{2,}[\-\s]?\w*\d+", v) for v in col_vals)
+                        has_ver_like = any(k in "".join(col_vals).upper() for k in ("WIFI", "插卡", "行货", "纳米", "柔光"))
+                        if has_code_like and "小型号" not in existing_before_cap and not any(n == "小型号" for n in inferred_names):
+                            inferred_names.append("小型号")
+                        elif has_ver_like:
+                            inferred_names.append("版本")
+                        else:
+                            inferred_names.append("小型号" if (offset == 0 and "小型号" not in existing_before_cap) else "规格")
+                    headers = headers[:hdr_cap_col] + inferred_names + headers[hdr_cap_col : max_cols - delta]
+
+    # 1.5 防御性兜底：若前两列表头完全重复为「小型号/网络型号」（如 ['小型号', '小型号', '容量', ...]），第 0 列必为主「型号」
+    if len(headers) >= 2:
+        h0_n, h1_n = _norm_header(headers[0]), _norm_header(headers[1])
+        if h0_n and h0_n == h1_n and any(k in h0_n for k in ("小型号", "网络型号", "型号编码")):
+            headers[0] = "型号"
 
     # 2. 剔除末尾表头为 `列N` 且全部数据行该列皆空的幽灵空列
     while max_cols > 1 and dummy_re.match(headers[-1].strip()):
@@ -603,11 +617,18 @@ def _detect_column_roles(headers: List[str]) -> Dict[str, Any]:
         elif hn in {"型号", "机型", "model", "设备名称", "手机型号", "平板型号"} and model_col is None:
             model_col = i
 
+    # 1.5 防御性兜底：若前两列均命为编码列（如历史残缺数据 ['小型号', '小型号', '容量', ...]），绝不互换角色，第 0 列为型号、第 1 列为编码
+    _code_kws = ("网络型号", "小型号", "型号编码", "机器编码", "代号", "sku", "编码")
+    if model_col is None and code_col is None and len(normed) >= 2:
+        if any(k in normed[0] for k in _code_kws) and any(k in normed[1] for k in _code_kws):
+            model_col = 0
+            code_col = 1
+
     # 2. 匹配编码列（含平板「小型号」）、容量列、备注列与系列主型号列
     for i, hn in enumerate(normed):
-        if i in (sec_col, model_col):
+        if i in (sec_col, model_col, code_col):
             continue
-        if code_col is None and any(k in hn for k in ("网络型号", "小型号", "型号编码", "机器编码", "代号", "sku", "编码")):
+        if code_col is None and any(k in hn for k in _code_kws):
             code_col = i
         elif cap_col is None and any(k in hn for k in ("容量", "内存", "配置", "规格", "storage", "gb")):
             cap_col = i
@@ -865,18 +886,43 @@ def _extract_code_family_prefix(val: str) -> str:
     return m.group(1).lower() if m else ""
 
 
+_CODE_LEADING_NOISE_TOKENS = {
+    "WIFI", "WIFI版", "WLAN", "WLAN版", "5G", "4G", "5G版", "4G版", "LTE",
+    "插卡", "插卡版", "蜂窝", "蜂窝版", "全网通", "行货", "国行", "港版", "美版",
+    "柔光", "柔光版", "纳米", "纳米版", "典藏版", "悦享版", "灵悦版", "标准版",
+    "青春版", "活力版", "性能版", "先锋版", "流金典藏版", "悦享柔光版",
+}
+
+
 def _code_family_key(val: str) -> str:
     """
     提取网络型号/具体型号的「机型族归属键」，用于严格拦截跨网码串机型：
+    - 先跳过前导版本/网络修饰词（如 'WIFI HEY4-W09' 跳过 'WIFI' 取真实硬件编码 'HEY4-W09'）；
     - 苹果 A 码（A2896 vs A2892）：每个 A 码唯一对应一款机型，保留全码；
-    - 带连字符编码（JAD-AL00 / JAD-AL50, PNM-AN10 / VER-AN10, MRO-W00 / MRO-AL10）：取连字符前缀；
-    - 三星 5 位码（A9080 / A8050 / A7070 / C5560 / S9480）：取前 3 位（a90 / a80 / a70 / c55 / s94）；
+    - 带连字符编码（JAD-AL00 / JAD-AL50, PNM-AN10 / VER-AN10, MRO-W00 / MRO-AL10, HEY4-W09 / HEY4-W19）：取连字符前缀；
+    - 三星 5 位码（A9080 / A8050 / A7070 / C5560 / S9480）：取全码；
     - 安卓字母+数字码（V2454A / V2454DA, M582Q / M582V, RMX3663）：取字母+数字主干。
     """
     raw = str(val or "").strip()
     if not raw:
         return ""
-    first_tok = re.split(r"[\s/(（]+", raw)[0].strip()
+    tokens = [t.strip() for t in re.split(r"[\s/(（)）]+", raw) if t.strip()]
+    if not tokens:
+        return ""
+    first_tok = ""
+    for tok in tokens:
+        if tok in {"-", "—", "不详", "无"}:
+            continue
+        up_t = tok.upper()
+        if up_t in _CODE_LEADING_NOISE_TOKENS or up_t.startswith("WIFI+"):
+            continue
+        if re.search(r"\d", tok) and re.search(r"[A-Za-z]", tok):
+            first_tok = tok
+            break
+        if not first_tok and not re.match(r"^[\u4e00-\u9fa5]+$", tok):
+            first_tok = tok
+    if not first_tok:
+        first_tok = tokens[0]
     if not first_tok or first_tok in {"-", "—", "不详", "无"}:
         return ""
     up = first_tok.upper()
@@ -892,6 +938,58 @@ def _code_family_key(val: str) -> str:
         return m_core.group(1).lower()
     alnum = re.sub(r"[^A-Za-z0-9]", "", up).lower()
     return alnum[:6] if len(alnum) >= 3 else alnum
+
+
+def _classify_tablet_net_edition(code_val: str, cap_val: str = "", meta_vals: Optional[List[str]] = None) -> str:
+    """
+    精准判定平板单行的网络版本类型（仅用于区分平板同机型下的「纯 WiFi 版」与「插卡/5G/4G/蜂窝版」互补版本）：
+    - 含 5g/4g/lte/插卡/蜂窝/全网通/cellular -> 'cellular'
+    - 仅含 wifi/wlan（不含上述蜂窝词） -> 'wifi'
+    - 无明确平板网络版本标识（含常规手机报价单） -> ''
+    """
+    blob = " ".join([str(code_val or ""), str(cap_val or "")] + [str(m or "") for m in (meta_vals or [])]).lower()
+    if not blob.strip():
+        return ""
+    has_cell = bool(re.search(r"(5g|4g|lte|插卡|蜂窝|全网通|cellular)", blob))
+    has_wifi = bool(re.search(r"(wifi|wi-fi|wlan)", blob))
+    if has_cell:
+        return "cellular"
+    if has_wifi:
+        return "wifi"
+    return ""
+
+
+_COLLAPSED_MODEL_CODE_RE = re.compile(r"(?<![A-Za-z0-9-])([A-Z]{2,6}\d?[A-Z]?-[A-Z0-9]{2,6})\b")
+_COLLAPSED_MODEL_CUE_RE = re.compile(
+    r"(寸|平板|pad|pro|air|mini|max|edge|款|年|典藏|高能|畅享|荣耀|小米|红米|联想|小新|拯救者|mate)",
+    re.IGNORECASE,
+)
+
+
+def _split_collapsed_model_and_code(text: str) -> Optional[Tuple[str, str]]:
+    """
+    安全拆回 9 列折叠切片把「型号 + 小型号」拼在同一格的数据（如：
+    'Mate pad Pro Max 2026年 13.2寸 GEM-W00 WIFI版' -> ('Mate pad Pro Max 2026年 13.2寸', 'GEM-W00 WIFI版')，
+    'Mate pad Pro 2026年 12寸 WIFI 柔光版 DAL-W00' -> ('Mate pad Pro 2026年 12寸', 'WIFI 柔光版 DAL-W00')）。
+    纯网码格（如 'AST-W00 WIFI' / 'WIFI HEY4-W09'）直接返回 None，绝不误拆。
+    """
+    s = str(text or "").strip()
+    if len(s) < 10:
+        return None
+    m = _COLLAPSED_MODEL_CODE_RE.search(s)
+    if not m or m.start() < 4:
+        return None
+    prefix = s[: m.start()].strip()
+    suffix = s[m.start() :].strip()
+    # 若网码之前带有归属网码格的 'WIFI / WIFI 柔光版 / WIFI 悦享柔光版' 修饰词，一并划归网码列
+    m_wifi_tail = re.search(r"(?:\s+|^)((?:wi-?fi|wlan)(?:\s+[\u4e00-\u9fa5]{1,8}版)?)$", prefix, re.IGNORECASE)
+    if m_wifi_tail:
+        moved = m_wifi_tail.group(1).strip()
+        prefix = prefix[: m_wifi_tail.start()].strip()
+        suffix = f"{moved} {suffix}".strip()
+    if len(prefix) < 4 or not _COLLAPSED_MODEL_CUE_RE.search(prefix):
+        return None
+    return prefix, suffix
 
 
 def _codes_same_family(c1: str, c2: str) -> bool:
@@ -1027,6 +1125,24 @@ def merge_sheets_into_single_quotation(
     else:
         candidate_sheets = sheets
 
+    # 在各区块独立清洗前，先记录所有原始/内嵌「xxx系列」分段表头（避免被 _clean_quotation_rows 剥离后丢失多系列信号，如苹果 Pro系列/Air系列/Mini系列）
+    pre_seen_series_headers: set = set()
+    for sh in candidate_sheets:
+        sh_hdrs = sh.get("headers") or []
+        sh_roles_pre = _detect_column_roles(sh_hdrs)
+        m_pre = sh_roles_pre.get("model_col")
+        c_pre = sh_roles_pre.get("cap_col")
+        if m_pre is not None and m_pre < len(sh_hdrs):
+            h_m = str(sh_hdrs[m_pre] or "").strip()
+            if h_m.endswith("系列"):
+                pre_seen_series_headers.add(h_m)
+        if m_pre is not None:
+            for r_pre in (sh.get("rows") or []):
+                mv_pre = str(r_pre[m_pre] if m_pre < len(r_pre) else "").strip()
+                cv_pre = str(r_pre[c_pre] if (c_pre is not None and c_pre < len(r_pre)) else "").strip()
+                if mv_pre.endswith("系列") and (cv_pre in {"容量", "内存"} or any("靓机" in str(x) or "充新" in str(x) for x in r_pre)):
+                    pre_seen_series_headers.add(mv_pre)
+
     # 先对每个区块独立清洗（防重复表头/残缺行/合并空型号），通用表则跳过报价单专属规则
     cleaned_sheets: List[Dict[str, Any]] = []
     for sh in candidate_sheets:
@@ -1056,14 +1172,31 @@ def merge_sheets_into_single_quotation(
         single = cleaned_sheets[0]
         single["name"] = final_name
         single.setdefault("section_header_rows", [])
+        if any_quote and len(pre_seen_series_headers) >= 2:
+            s_hdrs = single.get("headers") or []
+            s_roles = _detect_column_roles(s_hdrs)
+            s_mcol = s_roles.get("model_col")
+            if s_mcol is not None and s_mcol < len(s_hdrs) and str(s_hdrs[s_mcol]).strip().endswith("系列"):
+                s_hdrs[s_mcol] = "型号"
         return _global_post_clean_and_audit(single, doc_type=doc_type)
 
-    # 选用列数最完整（同列数取第 1 个）的子表作为顶部主表头
-    master_sheet = max(cleaned_sheets, key=lambda s: len(s.get("headers") or []))
+    # 选用结构最完整（同时含型号+网码、无重复表头，且列数最多）的子表作为顶部主表头
+    def _master_sheet_score(s: Dict[str, Any]) -> Tuple[int, int, int]:
+        hs = [str(h or "").strip() for h in (s.get("headers") or [])]
+        rl = _detect_column_roles(hs)
+        has_both = 1 if (rl.get("model_col") is not None and rl.get("code_col") is not None) else 0
+        no_dup_front = 1 if (len(hs) < 2 or _norm_header(hs[0]) != _norm_header(hs[1])) else 0
+        return (has_both, no_dup_front, len(hs))
+
+    master_sheet = max(cleaned_sheets, key=_master_sheet_score)
     master_headers = [
         str(h or f"列{i + 1}").strip() or f"列{i + 1}"
         for i, h in enumerate(master_sheet.get("headers") or [])
     ]
+    if len(master_headers) >= 2:
+        h0_n, h1_n = _norm_header(master_headers[0]), _norm_header(master_headers[1])
+        if h0_n and h0_n == h1_n and any(k in h0_n for k in ("小型号", "网络型号", "型号编码")):
+            master_headers[0] = "型号"
     master_types = master_sheet.get("col_types") or []
     master_len = len(master_headers)
 
@@ -1072,7 +1205,9 @@ def merge_sheets_into_single_quotation(
         (master_types[i] if i < len(master_types) and master_types[i] in VALID_COL_TYPES else "text")
         for i in range(master_len)
     ]
-    header_to_col: Dict[str, int] = {h: i for i, h in enumerate(master_headers)}
+    header_to_col: Dict[str, int] = {}
+    for i, h in enumerate(master_headers):
+        header_to_col.setdefault(h, i)
 
     mappings: List[List[int]] = []
     for sh in cleaned_sheets:
@@ -1091,7 +1226,7 @@ def merge_sheets_into_single_quotation(
     master_roles = _detect_column_roles(unified_headers)
     master_model_col = master_roles.get("model_col")
     skipped_series_header_variants = False
-    seen_series_headers: set = set()
+    seen_series_headers: set = set(pre_seen_series_headers)
     if master_model_col is not None and master_model_col < len(unified_headers) and unified_headers[master_model_col].endswith("系列"):
         seen_series_headers.add(unified_headers[master_model_col])
 
@@ -1112,7 +1247,7 @@ def merge_sheets_into_single_quotation(
             seen_series_headers.add(cur_header_row[master_model_col])
 
         # 若当前区块表头与上一区块存在实质差异（价格/容量/编码列有变化），保留区块小表头行；
-        # 若仅末尾备注列为空，或仅第 1 列在「xxx系列 / 型号」间切换而右侧全部价格列完全一致，则视作纯重复系列表头予以合并清理！
+        # 若仅末尾备注列为空，或仅第 1 列在「xxx系列 / 型号 / 9列折叠空首列」间切换而右侧全部列完全一致，则视作纯重复表头予以合并清理！
         if s_idx > 0 and cur_header_row != prev_header_row and any(cur_header_row):
             non_model_diff = any(
                 (ci != master_model_col)
@@ -1124,8 +1259,8 @@ def merge_sheets_into_single_quotation(
                 any_quote
                 and not non_model_diff
                 and master_model_col is not None
-                and _is_series_or_header_model(cur_header_row[master_model_col])
-                and _is_series_or_header_model(prev_header_row[master_model_col])
+                and (not cur_header_row[master_model_col] or _is_series_or_header_model(cur_header_row[master_model_col]))
+                and (not prev_header_row[master_model_col] or _is_series_or_header_model(prev_header_row[master_model_col]))
             )
             if non_model_diff:
                 section_header_rows.append(len(merged_rows))
@@ -1133,7 +1268,8 @@ def merge_sheets_into_single_quotation(
                 prev_header_row = cur_header_row
             elif only_series_model_header_swap:
                 skipped_series_header_variants = True
-                prev_header_row = cur_header_row
+                if cur_header_row[master_model_col]:
+                    prev_header_row = cur_header_row
 
         base_row_offset = len(merged_rows)
         for row in (sh.get("rows") or []):
@@ -1204,10 +1340,30 @@ def _global_post_clean_and_audit(sheet: Dict[str, Any], doc_type: str = "auto") 
     model_col = roles["model_col"]
     cap_col = roles["cap_col"]
     code_col = roles["code_col"]
+    meta_cols_list_top: List[int] = roles.get("meta_cols") or []
+    meta_cols_set_top = set(meta_cols_list_top)
     price_cols: List[int] = roles["price_cols"]
 
     if model_col is None:
         return sheet
+
+    # 0.5 拆回 9 列折叠切片留下的「型号列空 + 小型号列拼接了机型名与网码」行（不动刻意留空告警行）
+    if code_col is not None:
+        protected_model_rows_0 = {
+            int(w["row"])
+            for w in warnings
+            if str(w.get("col", "")).isdigit()
+            and int(w["col"]) == model_col
+            and _is_protected_blank_warning(w.get("reason", ""))
+        }
+        for r_i, r_val in enumerate(rows):
+            if r_i in sec_headers_set or r_i in protected_model_rows_0:
+                continue
+            if model_col < len(r_val) and code_col < len(r_val):
+                if not str(r_val[model_col] or "").strip() and str(r_val[code_col] or "").strip():
+                    split_res = _split_collapsed_model_and_code(r_val[code_col])
+                    if split_res is not None:
+                        r_val[model_col], r_val[code_col] = split_res
 
     # 预计算每行语义（型号/容量/容量GB/价格序列）
     sem_list = [_extract_row_semantics(r, roles) for r in rows]
@@ -1237,6 +1393,29 @@ def _global_post_clean_and_audit(sheet: Dict[str, Any], doc_type: str = "auto") 
     idx_map: Dict[int, int] = {}
     new_sems: List[tuple[str, str, tuple]] = []
     segment_start = 0
+    # 记录切缝同网码同价但机型名轻度漂移（如苹果 Mini 8 -> Mini 7 同为 A3595/A3597）的映射，供紧随其后的同网码尾行归正
+    seamed_code_model: Dict[Tuple[str, str], str] = {}
+
+    def _metas_compatible(ra: List[str], rb: List[str]) -> bool:
+        for mc in meta_cols_list_top:
+            va = re.sub(r"\s+", "", str(ra[mc] if mc < len(ra) else "")).lower()
+            vb = re.sub(r"\s+", "", str(rb[mc] if mc < len(rb) else "")).lower()
+            if not va or not vb or va == vb:
+                continue
+            if va in vb or vb in va:
+                continue
+            return False
+        return True
+
+    def _is_single_digit_drift(ma: str, mb: str) -> bool:
+        # 仅当两个机型名等长且只有 1 个字符不同、且该位置两边都是数字（如 Mini 8 2026款 vs Mini 7 2026款 的切缝漂移）时成立；
+        # 「标准版 vs 舒视版」这类真实不同版本（同网码同价）绝不视为漂移，严禁误合并！
+        a = re.sub(r"\s+", "", str(ma or "")).lower()
+        b = re.sub(r"\s+", "", str(mb or "")).lower()
+        if not a or len(a) != len(b) or a == b:
+            return False
+        diffs = [(x, y) for x, y in zip(a, b) if x != y]
+        return len(diffs) == 1 and diffs[0][0].isdigit() and diffs[0][1].isdigit()
 
     for orig_i, r in enumerate(rows):
         if orig_i in sec_headers_set:
@@ -1248,15 +1427,15 @@ def _global_post_clean_and_audit(sheet: Dict[str, Any], doc_type: str = "auto") 
             continue
 
         m_cur, c_cur, p_cur = sem_list[orig_i]
+        cur_code_norm = (
+            re.sub(r"\s+", "", str(r[code_col])).lower()
+            if code_col is not None and code_col < len(r)
+            else ""
+        )
         matched_prev: Optional[int] = None
 
         if len(p_cur) >= 2:
             lookback_start = max(segment_start, len(new_rows) - 6)
-            cur_code_norm = (
-                re.sub(r"\s+", "", str(r[code_col])).lower()
-                if code_col is not None and code_col < len(r)
-                else ""
-            )
             for prev_i in range(len(new_rows) - 1, lookback_start - 1, -1):
                 m_prev, c_prev, p_prev = new_sems[prev_i]
                 same_cap = (cap_col is None) or (bool(c_cur) and c_cur == c_prev)
@@ -1270,15 +1449,31 @@ def _global_post_clean_and_audit(sheet: Dict[str, Any], doc_type: str = "auto") 
                     # 且当前行并非容量回跳幽灵行，则必为两款独立机型，严禁误合并！
                     if cur_code_norm and prev_code_norm and cur_code_norm != prev_code_norm and not has_later_smaller_cap[orig_i]:
                         continue
-                    if _models_compatible_norm(m_prev, m_cur) or has_later_smaller_cap[orig_i]:
+                    same_exact_code_seam = (
+                        bool(cur_code_norm)
+                        and cur_code_norm == prev_code_norm
+                        and len(p_cur) >= 3
+                        and _metas_compatible(new_rows[prev_i], r)
+                        and _is_single_digit_drift(
+                            str(new_rows[prev_i][model_col] if model_col < len(new_rows[prev_i]) else ""),
+                            str(r[model_col] if model_col < len(r) else ""),
+                        )
+                    )
+                    if _models_compatible_norm(m_prev, m_cur) or has_later_smaller_cap[orig_i] or same_exact_code_seam:
                         matched_prev = prev_i
+                        if same_exact_code_seam and m_prev and m_cur and not _models_compatible_norm(m_prev, m_cur):
+                            seamed_code_model[(cur_code_norm, m_cur)] = str(new_rows[prev_i][model_col]).strip()
                         break
 
         if matched_prev is not None:
             # 保留前序更完整机型（如 13 PRO + A2639），只补全空白的备注/非编码列，绝不用幽灵行的网络型号覆盖
             pr = new_rows[matched_prev]
             m_prev = new_sems[matched_prev][0]
-            prefer_cur_model = len(m_cur) > len(m_prev) and not has_later_smaller_cap[orig_i]
+            prefer_cur_model = (
+                _models_compatible_norm(m_prev, m_cur)
+                and len(m_cur) > len(m_prev)
+                and not has_later_smaller_cap[orig_i]
+            )
             if prefer_cur_model and model_col < len(pr) and model_col < len(r):
                 pr[model_col] = r[model_col]
                 if code_col is not None and code_col < len(pr) and code_col < len(r) and str(r[code_col]).strip():
@@ -1287,13 +1482,24 @@ def _global_post_clean_and_audit(sheet: Dict[str, Any], doc_type: str = "auto") 
             for ci in range(min(len(pr), len(r))):
                 if ci in (model_col, code_col, cap_col):
                     continue
-                if not str(pr[ci]).strip() and str(r[ci]).strip():
+                pv_c = str(pr[ci]).strip()
+                rv_c = str(r[ci]).strip()
+                if not pv_c and rv_c:
                     pr[ci] = r[ci]
+                elif ci in meta_cols_set_top and pv_c and rv_c and len(rv_c) > len(pv_c):
+                    if re.sub(r"\s+", "", pv_c).lower() in re.sub(r"\s+", "", rv_c).lower():
+                        pr[ci] = r[ci]
             idx_map[orig_i] = matched_prev
         else:
+            row_copy = list(r)
+            if cur_code_norm and m_cur and (cur_code_norm, m_cur) in seamed_code_model and model_col < len(row_copy):
+                row_copy[model_col] = seamed_code_model[(cur_code_norm, m_cur)]
+                sem_updated = _extract_row_semantics(row_copy, roles)
+            else:
+                sem_updated = (m_cur, c_cur, p_cur)
             idx_map[orig_i] = len(new_rows)
-            new_rows.append(list(r))
-            new_sems.append((m_cur, c_cur, p_cur))
+            new_rows.append(row_copy)
+            new_sems.append(sem_updated)
 
     # 1.5 网络型号分组一致性自动纠偏：
     # 典型案例：过保 R63 把 A2639 第一行误延用上个机型名 '13 PRO MAX'，但同一 A2639 组后续 3 行均为 '13 PRO'
@@ -1559,21 +1765,43 @@ def _global_post_clean_and_audit(sheet: Dict[str, Any], doc_type: str = "auto") 
                 suspect_indices = [idx for idx, af in enumerate(affinities) if af < max_aff]
                 is_ambiguous_all = False
             else:
-                # 无任何网码字面佐证时（如 BRT-AN00 vs AAK-AN00 都识别为 荣耀 WIN RT 5G，或 A2896 vs A2892 都识别为 14 PRO MAX）：
-                # 无法判断究竟是上段漏字还是下段串行，只要存在容量重合或紧邻无缝切换，将全部冲突段一律留空标黄（彻底 0 静默错填！）
-                seen_caps_in_model: set = set(runs[0]["caps"])
-                has_real_conflict = False
-                for idx in range(1, len(runs)):
-                    g_cur = runs[idx]
-                    g_prev = runs[idx - 1]
-                    has_cap_overlap = bool(g_cur["caps"] & seen_caps_in_model)
-                    is_adjacent_switch = g_cur["start"] == g_prev["end"]
-                    if has_cap_overlap or is_adjacent_switch:
-                        has_real_conflict = True
-                        break
-                    seen_caps_in_model |= g_cur["caps"]
-                suspect_indices = list(range(len(runs))) if has_real_conflict else []
-                is_ambiguous_all = has_real_conflict
+                # 精准平板多网码豁免：仅当同一机型下的不同网码族严格对应互补的「纯 WiFi 版」与「插卡/5G/4G/蜂窝版」
+                # （如 荣耀平板 V6 的 KJR-W09 WIFI版 vs KRJ-AN00 WIFI+5G、Redmi Pad Pro 的 2405CRPFDC wifi版 vs 24074RPD2C wifi+5G），
+                # 且不存在任意两个不同网码族落在同一网络版本内时予以放行；手机表及同版本跨网码继续 100% 严格拦截！
+                fam_editions: Dict[str, set] = {}
+                for g_run in runs:
+                    for rk in range(g_run["start"], g_run["end"]):
+                        rk_row = new_rows[rk]
+                        rk_code = str(rk_row[code_col]).strip() if code_col < len(rk_row) else ""
+                        rk_cap = str(rk_row[cap_col]).strip() if (cap_col is not None and cap_col < len(rk_row)) else ""
+                        rk_metas = [str(rk_row[mc]).strip() for mc in meta_cols_list_top if mc < len(rk_row)]
+                        ed = _classify_tablet_net_edition(rk_code, rk_cap, rk_metas)
+                        if ed:
+                            fam_editions.setdefault(g_run["fam"], set()).add(ed)
+                is_complementary_tablet_editions = (
+                    len(distinct_fams) == 2
+                    and all(len(fam_editions.get(fk, set())) == 1 for fk in distinct_fams)
+                    and {next(iter(fam_editions[fk])) for fk in distinct_fams} == {"wifi", "cellular"}
+                )
+                if is_complementary_tablet_editions:
+                    suspect_indices = []
+                    is_ambiguous_all = False
+                else:
+                    # 无任何网码字面佐证时（如 BRT-AN00 vs AAK-AN00 都识别为 荣耀 WIN RT 5G，或 A2896 vs A2892 都识别为 14 PRO MAX）：
+                    # 无法判断究竟是上段漏字还是下段串行，只要存在容量重合或紧邻无缝切换，将全部冲突段一律留空标黄（彻底 0 静默错填！）
+                    seen_caps_in_model: set = set(runs[0]["caps"])
+                    has_real_conflict = False
+                    for idx in range(1, len(runs)):
+                        g_cur = runs[idx]
+                        g_prev = runs[idx - 1]
+                        has_cap_overlap = bool(g_cur["caps"] & seen_caps_in_model)
+                        is_adjacent_switch = g_cur["start"] == g_prev["end"]
+                        if has_cap_overlap or is_adjacent_switch:
+                            has_real_conflict = True
+                            break
+                        seen_caps_in_model |= g_cur["caps"]
+                    suspect_indices = list(range(len(runs))) if has_real_conflict else []
+                    is_ambiguous_all = has_real_conflict
 
             for s_idx in suspect_indices:
                 g_bad = runs[s_idx]
@@ -1762,6 +1990,24 @@ def _clean_quotation_rows(
 
     if model_col is None:
         return rows, warnings
+
+    # 先拆回 9 列折叠切片「型号列空 + 小型号列拼接了机型名与网码」的行（必须早于下方的防错填留空判定，否则会被误判为机型未识别）
+    if code_col is not None and code_col != model_col:
+        protected_pre = {
+            int(w["row"])
+            for w in (warnings or [])
+            if str(w.get("col", "")).isdigit()
+            and int(w["col"]) == model_col
+            and _is_protected_blank_warning(w.get("reason", ""))
+        }
+        rows = [list(r) for r in rows]
+        for r_i, r_val in enumerate(rows):
+            if r_i in protected_pre or model_col >= len(r_val) or code_col >= len(r_val):
+                continue
+            if not str(r_val[model_col] or "").strip() and str(r_val[code_col] or "").strip():
+                split_res = _split_collapsed_model_and_code(r_val[code_col])
+                if split_res is not None:
+                    r_val[model_col], r_val[code_col] = split_res
 
     header_tokens = {"型号", "机型", "model", "小型号", "网络型号", "容量", "内存", "备注", "扣费项", "蓝光", "蓝光/彩点", "面容/拆修"}
 
@@ -2392,6 +2638,24 @@ def merge_quotation_slices(
             if sh_copy.get("rows"):
                 combined_raw_sheets.append(sh_copy)
 
+    # 切片合并清洗前先收集全图出现过的全部「xxx系列」表头（含内嵌系列小表头），确保苹果 Pro/Air/Mini、华为 Mate pad 等多系列表顶栏正确归一为「型号」
+    slice_series_headers: set = set()
+    for rsh in combined_raw_sheets:
+        r_hdrs = rsh.get("headers") or []
+        r_roles = _detect_column_roles(r_hdrs)
+        m_i = r_roles.get("model_col")
+        c_i = r_roles.get("cap_col")
+        if m_i is not None and m_i < len(r_hdrs):
+            hm = str(r_hdrs[m_i] or "").strip()
+            if hm.endswith("系列"):
+                slice_series_headers.add(hm)
+        if m_i is not None:
+            for rr in (rsh.get("rows") or []):
+                mv = str(rr[m_i] if m_i < len(rr) else "").strip()
+                cv = str(rr[c_i] if (c_i is not None and c_i < len(rr)) else "").strip()
+                if mv.endswith("系列") and (cv in {"容量", "内存"} or any("靓机" in str(x) or "充新" in str(x) for x in rr)):
+                    slice_series_headers.add(mv)
+
     for rsh in combined_raw_sheets:
         rsh_is_quote = _is_quotation_sheet(
             rsh.get("headers") or [], rsh.get("rows") or [], quote_title or rsh.get("name", ""), doc_type
@@ -2405,6 +2669,12 @@ def merge_quotation_slices(
         rsh["style_preset"] = "quotation" if rsh_is_quote else "general"
 
     merged_sheet = merge_sheets_into_single_quotation(combined_raw_sheets, quote_title, stem, doc_type=doc_type)
+    if is_quote_doc and len(slice_series_headers) >= 2:
+        m_hdrs = merged_sheet.get("headers") or []
+        m_roles = _detect_column_roles(m_hdrs)
+        m_col = m_roles.get("model_col")
+        if m_col is not None and m_col < len(m_hdrs) and str(m_hdrs[m_col]).strip().endswith("系列"):
+            m_hdrs[m_col] = "型号"
     suggest_split = _should_keep_multi_sheets_separate(combined_raw_sheets, doc_type=doc_type)
     detected_doc_type = "quotation" if is_quote_doc else "general"
 
@@ -2953,9 +3223,15 @@ def _cross_verify_dual_sheets(
                     if same_p >= len(p_price_list) - 1 and dist <= 3:
                         score += 60
 
-                if p_cd_norm and _norm_compare_token(se["code"]) == p_cd_norm:
+                se_cd_norm = _norm_compare_token(se["code"])
+                se_m_norm = _norm_compare_token(se["model"])
+                if p_cd_norm and (
+                    se_cd_norm == p_cd_norm
+                    or (p_m_norm and (se["roles"].get("model_col") is None or not se_m_norm) and p_cd_norm in se_cd_norm and p_m_norm in se_cd_norm)
+                    or (se_m_norm and (p_m_col is None or not p_m_norm) and se_cd_norm and se_cd_norm in p_cd_norm and se_m_norm in p_cd_norm)
+                ):
                     score += 20
-                if p_m_norm and _norm_compare_token(se["model"]) == p_m_norm:
+                if p_m_norm and se_m_norm == p_m_norm:
                     score += 15
                 if p_cap_norm and _norm_cap_str(se["cap"]) == p_cap_norm:
                     score += 15
@@ -3008,7 +3284,26 @@ def _cross_verify_dual_sheets(
                 s_cd = se["code"]
                 if (p_cd or s_cd) and _norm_compare_token(p_cd) != _norm_compare_token(s_cd):
                     same_model_ok = (p_m_col is None) or (_norm_compare_token(p_m) == _norm_compare_token(se["model"]))
-                    if same_model_ok and _is_same_family_code_superset(p_cd, s_cd):
+                    # 兼容一方把「型号 + 小型号」折叠成 9 列单格而另一方正常分成 10 列两格的情况（实质完全一致，不误判分歧）
+                    p_norm_cd = _norm_compare_token(p_cd)
+                    s_norm_cd = _norm_compare_token(s_cd)
+                    p_norm_m = _norm_compare_token(p_m)
+                    s_norm_m = _norm_compare_token(se["model"])
+                    sec_collapsed_match = (
+                        bool(p_norm_m)
+                        and bool(p_norm_cd)
+                        and (se["roles"].get("model_col") is None or not s_norm_m)
+                        and (s_norm_cd == p_norm_m + p_norm_cd or (p_norm_m in s_norm_cd and p_norm_cd in s_norm_cd))
+                    )
+                    pri_collapsed_match = (
+                        bool(s_norm_m)
+                        and bool(s_norm_cd)
+                        and (p_m_col is None or not p_norm_m)
+                        and (p_norm_cd == s_norm_m + s_norm_cd or (s_norm_m in p_norm_cd and s_norm_cd in p_norm_cd))
+                    )
+                    if sec_collapsed_match or pri_collapsed_match:
+                        pass
+                    elif same_model_ok and _is_same_family_code_superset(p_cd, s_cd):
                         # 主模型完整保留了合并格内的全部同族多码（如 BAL-AL00 BAL-AL80），副模型误拆成单码 -> 采纳完整合并格
                         pass
                     elif same_model_ok and _is_same_family_code_superset(s_cd, p_cd):
@@ -3583,7 +3878,57 @@ def extract_tables_from_image(
             )
             ssh["rows"] = s_rows
             ssh["warnings"] = s_warns
-        dual_conflicts = _cross_verify_dual_sheets(raw_sheets, sec_raw, used_model, secondary_model_used)
+            ssh.setdefault("section_header_rows", [])
+            ssh["style_preset"] = "quotation" if ssh_is_quote else "general"
+
+        # 双模型结构择优：若主模型把「型号+小型号」折叠成 9 列或漏掉了型号列，而副模型完整读出两列且行数齐全（>=85%），
+        # 直接以结构更完整的副模型为骨架进行双向交叉核验（保留全部价格/容量核验，杜绝 9 列折叠导致的整段 A 列留空与误报分歧）
+        verify_pri_model = used_model
+        verify_sec_model = secondary_model_used
+        if any_quote and raw_sheets and sec_raw:
+            def _dual_col_completeness(sheet_list: List[Dict[str, Any]]) -> Tuple[int, int]:
+                tot = 0
+                both = 0
+                for sh_item in sheet_list:
+                    rl = _detect_column_roles(sh_item.get("headers") or [])
+                    mc, cc = rl.get("model_col"), rl.get("code_col")
+                    sh_rows = sh_item.get("rows") or []
+                    tot += len(sh_rows)
+                    if mc is not None and cc is not None:
+                        for rv in sh_rows:
+                            mv = str(rv[mc]).strip() if mc < len(rv) else ""
+                            cv = str(rv[cc]).strip() if cc < len(rv) else ""
+                            if mv and cv:
+                                both += 1
+                return tot, both
+
+            pri_tot, pri_both = _dual_col_completeness(raw_sheets)
+            sec_tot, sec_both = _dual_col_completeness(sec_raw)
+            if (
+                pri_tot > 0
+                and sec_tot >= max(2, int(pri_tot * 0.85))
+                and sec_both >= max(2, int(sec_tot * 0.60))
+                and pri_both < max(1, int(pri_tot * 0.40))
+            ):
+                if effective_prices_only:
+                    for ssh in sec_raw:
+                        sh_hdrs = ssh.get("headers") or []
+                        keep_cols = [i for i, h in enumerate(sh_hdrs) if not _is_note_header(h)]
+                        if keep_cols and len(keep_cols) < len(sh_hdrs):
+                            col_remap = {old_i: new_i for new_i, old_i in enumerate(keep_cols)}
+                            ssh["headers"] = [sh_hdrs[i] for i in keep_cols]
+                            old_types = ssh.get("col_types") or []
+                            ssh["col_types"] = [old_types[i] if i < len(old_types) else "text" for i in keep_cols]
+                            ssh["rows"] = [[r[i] if i < len(r) else "" for i in keep_cols] for r in (ssh.get("rows") or [])]
+                            ssh["warnings"] = [
+                                {"row": w["row"], "col": col_remap[int(w["col"])], "reason": w.get("reason", "")}
+                                for w in (ssh.get("warnings") or [])
+                                if int(w.get("col", -1)) in col_remap
+                            ]
+                raw_sheets, sec_raw = sec_raw, raw_sheets
+                verify_pri_model, verify_sec_model = secondary_model_used, used_model
+
+        dual_conflicts = _cross_verify_dual_sheets(raw_sheets, sec_raw, verify_pri_model, verify_sec_model)
         dual_verified = True
 
     # 无论双模型一致还是单模型降级：先零成本拆回连续多行同款粘连容量，对不上行数则标黄交由 Hydrogen 看图复核
