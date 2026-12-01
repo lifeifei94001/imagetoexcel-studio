@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from sqlalchemy import delete as sa_delete, text, update
 from sqlmodel import Session, desc, select
 
-from database import DB_MODE, _get_clean_env, bulk_insert_models, get_session
+from database import DB_MODE, _get_clean_env, bulk_insert_models, engine, ensure_db_ready, get_session
 from models import BatchJob, BatchJobItem, ConversionRecord, DailyQuota, ModelCodeMapping, utc_now_str, utc_today_str
 from services.auth_service import require_auth
 from services.b2_storage import (
@@ -42,6 +42,7 @@ from services.model_dict_service import (
     delete_mapping,
     delete_mappings_by_brand,
     delete_mappings_by_ids,
+    invalidate_dict_cache,
     list_brand_summary,
     list_mappings,
     query_mappings_with_summary,
@@ -928,11 +929,11 @@ def _ocr_error_status_code(err_msg: str) -> int:
     return 503
 
 
-def _make_dict_precheck_fn(session: Session):
-    """构造惰性云端字典预查闭包：仅当双模型实际产生分歧时才查一次库，零浪费、零 AI Token。"""
+def _make_dict_precheck_fn(session: Optional[Session] = None):
+    """构造惰性云端字典预查闭包：仅当双模型实际产生分歧时才查缓存/库（干净切片 0 DB 往返），零 AI Token。"""
 
-    def _precheck(raw_sheets: List[Dict[str, Any]], quote_title: str, source_filename: str) -> int:
-        idx = build_lookup_index(session)
+    def _run_with_session(active_sess: Session, raw_sheets: List[Dict[str, Any]], quote_title: str, source_filename: str) -> int:
+        idx = build_lookup_index(active_sess)
         if idx.get("count", 0) <= 0:
             return 0
         total_fixed = 0
@@ -952,14 +953,23 @@ def _make_dict_precheck_fn(session: Session):
                 for mid in all_hit_ids:
                     hit_counts[mid] = hit_counts.get(mid, 0) + 1
                 for mid, delta in hit_counts.items():
-                    rec = session.get(ModelCodeMapping, mid)
-                    if rec:
-                        rec.hit_count = int(rec.hit_count or 0) + delta
-                        session.add(rec)
-                session.commit()
+                    active_sess.exec(
+                        update(ModelCodeMapping)
+                        .where(ModelCodeMapping.id == mid)
+                        .values(hit_count=ModelCodeMapping.hit_count + delta)
+                    )
+                active_sess.commit()
+                invalidate_dict_cache(active_sess)
             except Exception:
                 pass
         return total_fixed
+
+    def _precheck(raw_sheets: List[Dict[str, Any]], quote_title: str, source_filename: str) -> int:
+        if session is not None:
+            return _run_with_session(session, raw_sheets, quote_title, source_filename)
+        ensure_db_ready()
+        with Session(engine) as lazy_sess:
+            return _run_with_session(lazy_sess, raw_sheets, quote_title, source_filename)
 
     return _precheck
 
@@ -976,9 +986,8 @@ async def extract_single_slice(
     doc_type: str = Form("auto"),
     dual_verify: bool = Form(True),
     hydrogen_judge: bool = Form(True),
-    session: Session = Depends(get_session),
 ) -> Dict[str, Any]:
-    """长图切片独立识别接口（默认双模型并发交叉核验 + 字典预查 + Hydrogen 旗舰复核残余歧义）。"""
+    """长图切片独立识别接口（干净切片 0 数据库依赖；仅出现双模型分歧时惰性查 60s 内存缓存字典 + Hydrogen 复核）。"""
     raw_bytes = await file.read()
     fname = _validate_upload_image(file, raw_bytes, slice_index)
     try:
@@ -995,7 +1004,7 @@ async def extract_single_slice(
             doc_type=doc_type,
             dual_verify=dual_verify,
             hydrogen_judge=hydrogen_judge,
-            dict_precheck_fn=_make_dict_precheck_fn(session) if dual_verify else None,
+            dict_precheck_fn=_make_dict_precheck_fn(None) if dual_verify else None,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=_ocr_error_status_code(str(exc)), detail=str(exc))

@@ -1,4 +1,6 @@
 import re
+import threading
+import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from sqlalchemy import delete as sa_delete, update as sa_update
@@ -11,6 +13,43 @@ from services.ocr_service import (
     _is_series_or_header_model,
     _norm_compare_token,
 )
+
+# 60 秒进程内只读缓存（按 SQLAlchemy bind 隔离，写/删/改立即失效），大幅削减 Turso 全表读请求
+_DICT_CACHE_TTL_SEC = 60.0
+_dict_cache_lock = threading.Lock()
+_dict_rows_cache: Dict[int, Tuple[float, List[ModelCodeMapping]]] = {}
+
+
+def _cache_bind_key(session: Session) -> int:
+    try:
+        bind = session.get_bind()
+        return id(bind) if bind is not None else 0
+    except Exception:
+        return 0
+
+
+def invalidate_dict_cache(session: Optional[Session] = None) -> None:
+    with _dict_cache_lock:
+        if session is None:
+            _dict_rows_cache.clear()
+        else:
+            _dict_rows_cache.pop(_cache_bind_key(session), None)
+
+
+def _get_cached_all_mappings(session: Session) -> List[ModelCodeMapping]:
+    bkey = _cache_bind_key(session)
+    now = time.monotonic()
+    with _dict_cache_lock:
+        cached = _dict_rows_cache.get(bkey)
+        if cached is not None and (now - cached[0]) < _DICT_CACHE_TTL_SEC:
+            return cached[1]
+    stmt = select(ModelCodeMapping).order_by(desc(ModelCodeMapping.hit_count), desc(ModelCodeMapping.id))
+    raw_rows = list(session.exec(stmt).all())
+    # 构造脱离 Session 的轻量快照副本，避免跨请求/跨会话触发 DetachedInstanceError
+    detached = [ModelCodeMapping(**r.model_dump()) for r in raw_rows]
+    with _dict_cache_lock:
+        _dict_rows_cache[bkey] = (time.monotonic(), detached)
+    return detached
 
 _DUAL_CANDIDATES_RE = re.compile(r"（[^：:]+[:：]\s*(.*?)\s*/\s*[^：:]+[:：]\s*(.*?)）")
 _INVALID_CODE_TOKENS = {"", "-", "—", "无", "不详", "未知", "网络型号", "小型号", "具体型号", "型号"}
@@ -244,8 +283,7 @@ def list_mappings(
     brand: str = "",
     limit: int = 500,
 ) -> List[ModelCodeMapping]:
-    stmt = select(ModelCodeMapping).order_by(desc(ModelCodeMapping.hit_count), desc(ModelCodeMapping.id))
-    rows = list(session.exec(stmt).all())
+    rows = list(_get_cached_all_mappings(session))
 
     b_filter = (brand or "").strip()
     if b_filter:
@@ -278,7 +316,7 @@ def list_mappings(
 
 def list_brand_summary(session: Session) -> List[Dict[str, Any]]:
     """统计云端字典中各标准品牌词条数量，供前端分品牌快速筛选展示。"""
-    rows = list(session.exec(select(ModelCodeMapping)).all())
+    rows = _get_cached_all_mappings(session)
     counts: Dict[str, int] = {}
     for r in rows:
         label = canonicalize_brand_label(r.brand_hint, r.model_name, r.network_code) or "未分类"
@@ -296,12 +334,10 @@ def query_mappings_with_summary(
     limit: int = 2000,
 ) -> Dict[str, Any]:
     """
-    三合一单次查询（取代原先 3 次 Turso 全表 SELECT）：
-    仅执行 1 次 SELECT，同时计算 total、brands 统计与筛选结果 items，单次遍历计算 canonical_brand，
-    将字典接口服务端耗时缩短约 3 倍。
+    三合一单次查询（配合 60s 内存只读缓存，热命中 0ms 零 Turso 往返）：
+    仅执行至多 1 次 SELECT，同时计算 total、brands 统计与筛选结果 items。
     """
-    stmt = select(ModelCodeMapping).order_by(desc(ModelCodeMapping.hit_count), desc(ModelCodeMapping.id))
-    all_rows = list(session.exec(stmt).all())
+    all_rows = _get_cached_all_mappings(session)
     total = len(all_rows)
 
     b_filter = (brand or "").strip()
@@ -354,8 +390,7 @@ def query_mappings_with_summary(
 
 
 def count_mappings(session: Session) -> int:
-    rows = session.exec(select(ModelCodeMapping.id)).all()
-    return len(rows)
+    return len(_get_cached_all_mappings(session))
 
 
 def upsert_mappings(
@@ -439,6 +474,7 @@ def upsert_mappings(
         bulk_insert_models(session, ModelCodeMapping, list(new_by_pair.values()))
     if created > 0 or updated > 0:
         session.commit()
+        invalidate_dict_cache(session)
 
     return {
         "created": created,
@@ -454,6 +490,7 @@ def delete_mapping(session: Session, mapping_id: int) -> bool:
         return False
     session.delete(rec)
     session.commit()
+    invalidate_dict_cache(session)
     return True
 
 
@@ -462,6 +499,7 @@ def clear_all_mappings(session: Session) -> int:
     if cnt > 0:
         session.exec(sa_delete(ModelCodeMapping))
         session.commit()
+    invalidate_dict_cache(session)
     return cnt
 
 
@@ -488,6 +526,7 @@ def delete_mappings_by_brand(session: Session, brand: str) -> int:
         chunk = target_ids[i : i + 200]
         session.exec(sa_delete(ModelCodeMapping).where(ModelCodeMapping.id.in_(chunk)))
     session.commit()
+    invalidate_dict_cache(session)
     return len(target_ids)
 
 
@@ -506,6 +545,7 @@ def delete_mappings_by_ids(session: Session, ids: List[int]) -> int:
         chunk = valid_ids[i : i + 200]
         session.exec(sa_delete(ModelCodeMapping).where(ModelCodeMapping.id.in_(chunk)))
     session.commit()
+    invalidate_dict_cache(session)
     return len(valid_ids)
 
 
@@ -531,12 +571,13 @@ def update_mappings_brand(session: Session, ids: List[int], new_brand: str) -> T
             .values(brand_hint=norm_brand, updated_at=now_str)
         )
     session.commit()
+    invalidate_dict_cache(session)
     return len(valid_ids), norm_brand
 
 
 def build_lookup_index(session: Session) -> Dict[str, Any]:
-    """单次轻量查询加载全部映射，构建带标准品牌集合的内存 O(1) 双向索引（毫秒级，零 AI Token）。"""
-    rows = list(session.exec(select(ModelCodeMapping)).all())
+    """基于 60s 只读快照缓存构建带标准品牌集合的内存 O(1) 双向索引（热命中 0 次 Turso 往返、零 AI Token）。"""
+    rows = _get_cached_all_mappings(session)
     code_to_models: Dict[str, List[Tuple[ModelCodeMapping, Set[str]]]] = {}
     model_to_codes: Dict[str, List[Tuple[ModelCodeMapping, Set[str]]]] = {}
     for r in rows:
@@ -783,11 +824,13 @@ def apply_model_dict_to_result(
             for mid in all_hit_ids:
                 hit_counts[mid] = hit_counts.get(mid, 0) + 1
             for mid, delta in hit_counts.items():
-                rec = session.get(ModelCodeMapping, mid)
-                if rec:
-                    rec.hit_count = int(rec.hit_count or 0) + delta
-                    session.add(rec)
+                session.exec(
+                    sa_update(ModelCodeMapping)
+                    .where(ModelCodeMapping.id == mid)
+                    .values(hit_count=ModelCodeMapping.hit_count + delta)
+                )
             session.commit()
+            invalidate_dict_cache(session)
         except Exception:
             pass
 

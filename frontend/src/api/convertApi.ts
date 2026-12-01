@@ -316,7 +316,18 @@ export function extractApiError(err: unknown): string {
     ) {
       return `模型通道临时限流或网关超时 (HTTP ${status || 502})，可稍等片刻后点「仅重试失败图片」补跑`;
     }
-    if (err.code === "ECONNABORTED") return "单段识别超过 65 秒超时，请点击「重试失败图片」补跑或切单模型";
+    if (err.code === "ECONNABORTED") {
+      const reqUrl = String(err.config?.url || "");
+      const isOcrRoute =
+        reqUrl.includes("/extract-slice") ||
+        reqUrl.includes("/process-item") ||
+        reqUrl.includes("/judge-conflicts") ||
+        reqUrl === "/extract";
+      if (isOcrRoute) {
+        return "单段识别请求超时，请点击「重试失败图片」补跑或切单模型";
+      }
+      return "服务端或云端数据库响应超时，请稍后重试（若持续超时请检查 Turso 数据库状态）";
+    }
     return err.message || "网络请求失败";
   }
   return err instanceof Error ? err.message : "发生未知异常";
