@@ -165,7 +165,7 @@ class TursoHttpCursor:
 
         stmt = self._build_stmt(sql, parameters)
         no_ret = "RETURNING " not in sql_upper
-        if no_ret and sql_upper.startswith(("DELETE ", "UPDATE ")):
+        if no_ret and sql_upper.startswith(("DELETE ", "UPDATE ", "INSERT OR ")):
             self.conn._pending_writes.append({"type": "execute", "stmt": stmt})
             self.description = None
             self._rows = []
@@ -296,7 +296,7 @@ class TursoHttpConnection:
             headers["Authorization"] = f"Bearer {self.auth_token}"
 
         last_exc: Optional[Exception] = None
-        req_timeouts = [(5.0, 14.0), (5.0, 10.0)]
+        req_timeouts = [(6.0, 24.0), (6.0, 18.0)]
         for attempt, t_pair in enumerate(req_timeouts):
             sess = self._get_session()
             t0 = time.monotonic()

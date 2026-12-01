@@ -382,7 +382,7 @@ export async function fetchHealth() {
 }
 
 export async function fetchQuota(): Promise<QuotaInfo> {
-  const { data } = await http.get<QuotaInfo>("/quota", { timeout: 22000 });
+  const { data } = await http.get<QuotaInfo>("/quota", { timeout: 35000 });
   return data;
 }
 
@@ -482,7 +482,7 @@ export async function createBatchJob(params: {
       total_items: params.totalItems,
       client_id: params.clientId || getClientSessionId(),
     },
-    { timeout: 25000 }
+    { timeout: 45000 }
   );
   return data;
 }
@@ -490,7 +490,7 @@ export async function createBatchJob(params: {
 export async function fetchActiveJobs(clientId?: string): Promise<ActiveJobsResponse> {
   const { data } = await http.get<ActiveJobsResponse>("/jobs/active", {
     params: { client_id: clientId || getClientSessionId() },
-    timeout: 12000,
+    timeout: 18000,
   });
   return data;
 }
@@ -501,7 +501,7 @@ export async function sendJobHeartbeat(jobUid: string, clientId?: string): Promi
     {
       client_id: clientId || getClientSessionId(),
     },
-    { timeout: 12000 }
+    { timeout: 18000 }
   );
 }
 
@@ -520,7 +520,7 @@ export async function resumeBatchJob(
     {
       client_id: clientId || getClientSessionId(),
     },
-    { timeout: 25000 }
+    { timeout: 45000 }
   );
   return data;
 }

@@ -150,24 +150,17 @@ def _seconds_since(ts: Optional[str]) -> float:
 
 
 def _save_client_lock(session: Session, job_uid: str, client_id: str) -> None:
-    """无 SELECT 往返直接覆写客户端运行锁（DELETE + executemany 缓冲入同一次 Turso pipeline 提交）。"""
+    """缓冲入同一次 Turso pipeline 提交，零额外 HTTP 往返覆写客户端运行锁。"""
     if not client_id:
         return
     lock_key = f"{CLIENT_LOCK_PREFIX}{job_uid}"
     now_str = utc_now_str()
     session.execute(sa_delete(DailyQuota).where(DailyQuota.quota_date == lock_key))
-    bulk_insert_models(
-        session,
-        DailyQuota,
-        [
-            {
-                "quota_date": lock_key,
-                "client_key": client_id[:64],
-                "used_count": 0,
-                "daily_limit": 0,
-                "updated_at": now_str,
-            }
-        ],
+    session.execute(
+        text(
+            "INSERT OR REPLACE INTO dailyquota (quota_date, client_key, used_count, daily_limit, updated_at) "
+            "VALUES (:q, :c, 0, 0, :u)"
+        ).bindparams(q=lock_key, c=client_id[:64], u=now_str)
     )
 
 
@@ -535,7 +528,7 @@ def create_batch_job(req: CreateJobRequest, session: Session = Depends(get_sessi
     job_uid = uuid.uuid4().hex[:12]
     now_str = utc_now_str()
     storage_backend = "b2" if b2_is_enabled() else "local"
-    # 客户端锁先缓冲入同一次 pipeline，随 BatchJob INSERT 单次往返原子提交（4 次往返压缩为 1 次！）
+    # 客户端锁先缓冲入 _pending_writes，随 BatchJob INSERT 真正合并为 1 次 Turso pipeline HTTP 往返！
     if req.client_id:
         _save_client_lock(session, job_uid, req.client_id)
     job = BatchJob(
@@ -579,26 +572,20 @@ def get_active_running_jobs(
     client_id: str = Query(default=""),
     session: Session = Depends(get_session),
 ) -> Dict[str, Any]:
-    """查询当前是否有正在运行中的批处理任务（批量查子项与锁，杜绝 N+1 往返放大延迟）。"""
+    """查询当前是否有活跃运行中的批处理任务（先按心跳窗口过滤，过期僵死任务绝不触发额外查子项/锁往返）。"""
     running_jobs = list(
         session.exec(select(BatchJob).where(BatchJob.status == "running").order_by(desc(BatchJob.id)).limit(10)).all()
     )
-    if not running_jobs:
+    fresh_jobs = [j for j in running_jobs if _seconds_since(j.updated_at or j.created_at) <= ACTIVE_HEARTBEAT_WINDOW_SECONDS]
+    if not fresh_jobs:
         return {
             "has_other_active": False,
             "other_active_jobs": [],
             "active_jobs": [],
         }
 
-    job_uids = [j.job_uid for j in running_jobs]
+    job_uids = [j.job_uid for j in fresh_jobs]
     lock_keys = [f"{CLIENT_LOCK_PREFIX}{uid}" for uid in job_uids]
-    all_items = session.exec(
-        select(BatchJobItem).where(BatchJobItem.job_uid.in_(job_uids)).order_by(BatchJobItem.item_index)
-    ).all()
-    items_by_uid: Dict[str, List[BatchJobItem]] = {}
-    for it in all_items:
-        items_by_uid.setdefault(it.job_uid, []).append(it)
-
     lock_rows = session.exec(select(DailyQuota).where(DailyQuota.quota_date.in_(lock_keys))).all()
     locks_by_uid: Dict[str, str] = {
         str(r.quota_date)[len(CLIENT_LOCK_PREFIX) :]: str(r.client_key or "")
@@ -608,24 +595,14 @@ def get_active_running_jobs(
 
     active_list: List[Dict[str, Any]] = []
     other_active: List[Dict[str, Any]] = []
-    any_reconciled = False
 
-    for j in running_jobs:
-        j_items = items_by_uid.get(j.job_uid, [])
-        real_completed, _, changed = _reconcile_job_state(session, j, j_items)
-        if changed:
-            any_reconciled = True
-        if j.status != "running":
-            continue
-        age_sec = _seconds_since(j.updated_at or j.created_at)
-        if age_sec > ACTIVE_HEARTBEAT_WINDOW_SECONDS:
-            continue
+    for j in fresh_jobs:
         owner_cid = locks_by_uid.get(j.job_uid, "")
         is_self = bool(client_id and owner_cid and owner_cid == client_id)
         info = {
             "job_uid": j.job_uid,
             "title": j.title,
-            "completed_items": real_completed,
+            "completed_items": int(j.completed_items or 0),
             "total_items": j.total_items,
             "created_at": j.created_at,
             "updated_at": j.updated_at,
@@ -635,9 +612,6 @@ def get_active_running_jobs(
         active_list.append(info)
         if not is_self:
             other_active.append(info)
-
-    if any_reconciled:
-        session.commit()
 
     return {
         "has_other_active": len(other_active) > 0,
