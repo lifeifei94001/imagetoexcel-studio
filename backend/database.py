@@ -296,12 +296,18 @@ class TursoHttpConnection:
             headers["Authorization"] = f"Bearer {self.auth_token}"
 
         last_exc: Optional[Exception] = None
-        for attempt in range(3):
+        req_timeouts = [(5.0, 14.0), (5.0, 10.0)]
+        for attempt, t_pair in enumerate(req_timeouts):
             sess = self._get_session()
+            t0 = time.monotonic()
             try:
-                resp = sess.post(self.pipeline_url, json=payload, headers=headers, timeout=(6.0, 22.0))
+                resp = sess.post(self.pipeline_url, json=payload, headers=headers, timeout=t_pair)
             except requests.RequestException as exc:
                 last_exc = exc
+                print(
+                    f"[turso] attempt={attempt + 1}/{len(req_timeouts)} err={type(exc).__name__} elapsed={time.monotonic() - t0:.1f}s",
+                    flush=True,
+                )
                 # 仅重置当前线程私有的 Session，绝不关闭其他并发请求正在使用的连接池，彻底杜绝连接池雪崩！
                 if self._explicit_session is None:
                     _reset_thread_turso_session()
@@ -310,12 +316,18 @@ class TursoHttpConnection:
                         self._explicit_session.close()
                     except Exception:
                         pass
-                if attempt < 2:
+                if attempt + 1 < len(req_timeouts):
                     time.sleep(0.35 * (attempt + 1))
                     continue
-                raise sqlite3.OperationalError(f"Turso 网络连接闪断，重试 3 次仍失败：{exc}") from exc
+                raise sqlite3.OperationalError(
+                    f"Turso 云端数据库连接超时或闪断（{type(exc).__name__}，请检查 Turso 控制台状态或稍后重试）"
+                ) from exc
 
-            if resp.status_code in (429, 502, 503, 504) and attempt < 2:
+            if resp.status_code in (429, 502, 503, 504) and attempt + 1 < len(req_timeouts):
+                print(
+                    f"[turso] attempt={attempt + 1}/{len(req_timeouts)} http={resp.status_code} elapsed={time.monotonic() - t0:.1f}s",
+                    flush=True,
+                )
                 time.sleep(0.5 * (attempt + 1))
                 continue
             if resp.status_code != 200:
@@ -334,7 +346,7 @@ class TursoHttpConnection:
             for item in data.get("results", []):
                 if item.get("type") == "error":
                     msg = str((item.get("error") or {}).get("message") or "")
-                    if "temporarily exceeded" in msg.lower() and attempt < 2:
+                    if "temporarily exceeded" in msg.lower() and attempt + 1 < len(req_timeouts):
                         transient_err = msg
                         break
                     raise sqlite3.DatabaseError(f"Turso SQL 错误: {msg}")
@@ -456,9 +468,13 @@ def ensure_db_ready() -> None:
                     SQLModel.metadata.create_all(engine, checkfirst=True)
             _db_initialized = True
         except Exception as exc:
-            if "already exists" in str(exc).lower():
+            err_low = str(exc).lower()
+            if "already exists" in err_low:
                 _db_initialized = True
                 return
+            # 若是网络超时、鉴权失败或上游 5xx，直接透传明确错误，绝不盲目再跑一轮 create_all 把超时翻倍！
+            if any(k in err_low for k in ("超时", "timeout", "闪断", "jwt", "认证", "http 4", "http 5")):
+                raise
             try:
                 SQLModel.metadata.create_all(engine, checkfirst=True)
             except Exception as inner_exc:
