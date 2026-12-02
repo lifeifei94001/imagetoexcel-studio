@@ -1025,10 +1025,10 @@ def _is_quotation_sheet(
     doc_type: str = "auto",
 ) -> bool:
     """
-    自动区分「手机/平板报价单」与「通用多场景表格」（财务报表/发票/库存/考勤/日程等）：
+    自动区分「3C/数码多档回收报价单」与「通用多场景表格」（财务报表/流水账/发票/工程单/B2B产品报价单/库存/考勤等）：
     - doc_type='quotation' 强制报价单模式；
     - doc_type='general' 强制通用表格模式；
-    - doc_type='auto' 基于表头语义、容量列实测占比与标题特征综合打分（>=2 判定为报价单）。
+    - doc_type='auto' 基于 3C 成色档位、真实容量列占比、通用商业表头排除项综合判定，杜绝普通 B2B「产品报价单」误入 3C 报价通道。
     """
     dt = (doc_type or "auto").strip().lower()
     if dt == "quotation":
@@ -1044,14 +1044,28 @@ def _is_quotation_sheet(
     strong_hits = sum(1 for kw in strong_quote_kws if kw in h_join)
     score += min(4, strong_hits * 2)
 
+    # 兼容跨渠道 3C 回收报价单的数字成色档位表头（如拍机堂的 99 / 95 / 9 / 85 / 8 / 99新 / 95新）
+    numeric_grade_tokens = {"99", "98", "95", "90", "9", "85", "80", "8", "75", "7", "99新", "95新", "9成新", "9成", "8成"}
+    numeric_grade_hits = sum(1 for h in h_list if re.sub(r"\s+", "", h) in numeric_grade_tokens)
+    if numeric_grade_hits >= 3:
+        score += 3
+
     roles = _detect_column_roles(h_list)
     cap_col = roles.get("cap_col")
+    cap_ratio = 0.0
     if cap_col is not None and rows:
         sample_caps = [str(r[cap_col]).strip() for r in rows[:25] if cap_col < len(r) and str(r[cap_col]).strip()]
         if sample_caps:
             cap_ratio = sum(1 for v in sample_caps if _is_capacity_value(v)) / len(sample_caps)
             if cap_ratio >= 0.5:
                 score += 2
+
+    # 强通用商业/财务/工程表格特征快速豁免（如 B2B「产品报价单」：序号|产品名称|规格型号|数量|单位|单价|金额）
+    general_biz_kws = ("序号", "单位", "数量", "单价", "金额", "摘要", "收入", "支出", "余额", "部门", "物资", "税率", "规格型号", "今年", "去年")
+    general_hits = sum(1 for kw in general_biz_kws if kw in h_join)
+    has_strong_3c_signal = strong_hits >= 1 or numeric_grade_hits >= 3 or cap_ratio >= 0.5
+    if general_hits >= 2 and not has_strong_3c_signal:
+        return False
 
     if any(k in h_join for k in ("型号", "机型", "小型号", "网络型号")) or any(h.endswith("系列") for h in h_list):
         score += 1
@@ -1060,7 +1074,8 @@ def _is_quotation_sheet(
     if any(k in t_s for k in ("报价", "回收", "靓机", "过保", "在保", "平板行货")):
         score += 1
 
-    return score >= 2
+    # auto 模式下必须至少命中 1 项 3C 报价强特征（成色档位 / 数字成色组 / 实测容量占比 >=50%），避免单凭「报价+型号」误判
+    return has_strong_3c_signal and score >= 2
 
 
 def _should_keep_multi_sheets_separate(sheets: List[Dict[str, Any]], doc_type: str = "auto") -> bool:
@@ -1247,11 +1262,28 @@ def merge_sheets_into_single_quotation(
             seen_series_headers.add(cur_header_row[master_model_col])
 
         # 若当前区块表头与上一区块存在实质差异（价格/容量/编码列有变化），保留区块小表头行；
-        # 若仅末尾备注列为空，或仅第 1 列在「xxx系列 / 型号 / 9列折叠空首列」间切换而右侧全部列完全一致，则视作纯重复表头予以合并清理！
+        # 若仅末尾备注列为空，或仅第 1 列在「xxx系列 / 型号 / 9列折叠空首列」间切换、或仅同义描述列切换（如 版本 <-> 网络制式）而其余列一致，则视作纯重复表头予以合并清理！
         if s_idx > 0 and cur_header_row != prev_header_row and any(cur_header_row):
+            _syn_header_groups = (
+                {"版本", "网络制式", "网络", "制式"},
+                {"小型号", "网络型号", "具体型号"},
+                {"容量", "内存"},
+                {"备注", "备注扣费项目", "备注扣费项", "扣费说明", "扣费项"},
+            )
+
+            def _hdr_same_or_syn(h1: str, h2: str) -> bool:
+                n1, n2 = _norm_header(h1), _norm_header(h2)
+                if n1 == n2:
+                    return True
+                if any_quote and n1 and n2:
+                    for grp in _syn_header_groups:
+                        if n1 in grp and n2 in grp:
+                            return True
+                return False
+
             non_model_diff = any(
                 (ci != master_model_col)
-                and (cur_header_row[ci] != prev_header_row[ci])
+                and (not _hdr_same_or_syn(cur_header_row[ci], prev_header_row[ci]))
                 and (cur_header_row[ci] != "" or not _is_note_header(prev_header_row[ci]))
                 for ci in range(total_cols)
             )
@@ -2689,6 +2721,7 @@ def merge_quotation_slices(
     total_hydrogen_fixed = sum(int(sr.get("hydrogen_fixed_count") or 0) for sr in slice_results)
     total_dict_precheck = sum(int(sr.get("dict_precheck_fixed_count") or 0) for sr in slice_results)
     hydrogen_statuses = [str(sr.get("hydrogen_status") or "") for sr in slice_results if sr.get("hydrogen_status")]
+    hydrogen_err_details = [str(sr.get("hydrogen_detail") or "").strip() for sr in slice_results if sr.get("hydrogen_detail")]
     notice_str = (
         f"长图已分 {len(slice_results)} 段高清切片提取并去重合并"
         f"（共 {len(merged_sheet.get('rows') or [])} 行 · {'报价单模式' if is_quote_doc else '通用表格模式'}）"
@@ -2702,7 +2735,9 @@ def merge_quotation_slices(
     elif "timeout" in hydrogen_statuses:
         notice_str += " · Hydrogen 旗舰复核超时（残余分歧已标黄）"
     elif "error" in hydrogen_statuses:
-        notice_str += " · Hydrogen 旗舰通道暂忙（残余分歧已标黄）"
+        err_hint = _summarize_judge_error(hydrogen_err_details[0]) if hydrogen_err_details else ""
+        suffix = f"：{err_hint}" if err_hint else ""
+        notice_str += f" · Hydrogen 旗舰通道暂忙{suffix}（残余分歧已标黄）"
 
     return {
         "title": quote_title,
@@ -2742,10 +2777,30 @@ def _parse_model_json(text_out: str) -> Dict[str, Any]:
     return json.loads(repaired, strict=False)
 
 
+def _summarize_judge_error(detail: str) -> str:
+    """将第三模型复核失败详情压缩为简短可读状态（不含任何密钥）。"""
+    s = str(detail or "").strip()
+    if not s:
+        return ""
+    low = s.lower()
+    if "503" in low or "high demand" in low or "unavailable" in low:
+        return "上游503拥堵"
+    if "404" in low or "not found" in low or "not supported" in low:
+        return "模型不可用"
+    if "400" in low or "invalid" in low:
+        return "参数不兼容"
+    if "429" in low or "rpm" in low:
+        return "RPM限流"
+    if "超时" in s or "timeout" in low or "预算不足" in s:
+        return "复核超时"
+    return s[:24]
+
+
 def _norm_compare_token(val: str) -> str:
-    """宽松比对键：忽略空格、大小写、全半角括号与连接符/斜杠，避免「红魔6」vs「红魔 6」、「MRO-W00 / MRO-W10」vs「MRO-W00 MRO-W10」等无害微差误报分歧。"""
+    """宽松比对键：忽略空格、大小写、全半角括号与连接符/斜杠，并将数字后的中文单位「英寸」归一为「寸」（如 12.1英寸 <-> 12.1寸）。"""
     s = str(val or "").strip().lower()
     s = s.replace("（", "(").replace("）", ")").replace("＋", "+").replace("／", "/")
+    s = re.sub(r"(\d(?:\.\d+)?)\s*英寸", r"\1寸", s)
     return re.sub(r"[\s\-_/·]+", "", s)
 
 
@@ -3123,20 +3178,187 @@ def _is_glued_multi_cap_vs_clean(glued_val: str, clean_val: str) -> bool:
     return bool(c_norm and g_norm and c_norm in g_norm and len(g_norm) > len(c_norm))
 
 
-def _cross_verify_dual_sheets(
+def _norm_general_cell(val: str) -> Tuple[str, bool]:
+    """
+    通用表格单元格标准化比对键，返回 (normalized_key, is_numeric_like)：
+    - 数值/金额/百分比：剥离货币符号与千分位逗号，并去掉无意义的末尾 .00（如 ¥1,200.00 <-> 1200），确保真实数字差异 100% 检出；
+    - 文本/日期/编号：统一全半角括号与常见标点、忽略多余空格与大小写、数字后「英寸」归一为「寸」。
+    """
+    raw = str(val or "").strip()
+    if not raw:
+        return "", False
+    # 数值/金额/百分比判定
+    num_cand = re.sub(r"[¥￥$€£,\s]", "", raw)
+    is_pct = num_cand.endswith("%")
+    num_core = num_cand[:-1] if is_pct else num_cand
+    if re.match(r"^[+-]?\d+(?:\.\d+)?$", num_core):
+        try:
+            f_val = float(num_core)
+            if f_val == int(f_val):
+                norm_n = str(int(f_val))
+            else:
+                norm_n = f"{f_val:.8f}".rstrip("0").rstrip(".")
+            return (f"{norm_n}%" if is_pct else norm_n), True
+        except Exception:
+            pass
+    s = raw.lower()
+    s = (
+        s.replace("（", "(").replace("）", ")").replace("＋", "+").replace("／", "/")
+        .replace("，", ",").replace("。", ".").replace("：", ":").replace("；", ";")
+        .replace("、", ",").replace("—", "-").replace("－", "-")
+    )
+    s = re.sub(r"(\d(?:\.\d+)?)\s*英寸", r"\1寸", s)
+    s = re.sub(r"\s+", "", s)
+    return s, False
+
+
+def _general_cells_substantively_equal(v1: str, v2: str) -> bool:
+    """判断通用表格两个单元格是否实质一致（数字严格比对；长段纯说明忽略极细微标点差异但仍严查数字）。"""
+    n1, is_num1 = _norm_general_cell(v1)
+    n2, is_num2 = _norm_general_cell(v2)
+    if n1 == n2:
+        return True
+    if not n1 or not n2:
+        return False
+    if is_num1 or is_num2:
+        return False
+    # 剥离外围纯标点后一致（如末尾句号/冒号微差）
+    p1 = re.sub(r"[,.;:()\[\]\"'`·\-_/]+", "", n1)
+    p2 = re.sub(r"[,.;:()\[\]\"'`·\-_/]+", "", n2)
+    if p1 and p1 == p2:
+        return True
+    # 长段纯说明文本（>30 字）：仅当提取出的全部数字序列完全一致且字符相似度 >= 0.88 时视作无害断句/标点微差
+    if max(len(n1), len(n2)) > 30:
+        if re.findall(r"\d+(?:\.\d+)?", n1) == re.findall(r"\d+(?:\.\d+)?", n2):
+            import difflib
+            if difflib.SequenceMatcher(None, n1, n2).ratio() >= 0.88:
+                return True
+    return False
+
+
+def _cross_verify_general_sheets(
     primary_sheets: List[Dict[str, Any]],
     secondary_sheets: List[Dict[str, Any]],
     primary_model: str,
     secondary_model: str,
 ) -> int:
     """
+    通用多场景表格（财务报表/流水账/工程单/提料清单/B2B产品报价单/发票等）全列逐格双模型交叉核验：
+    - 要求同列数且副模型行数覆盖 >= 80%（避免截断副模型误伤）；
+    - 在局部窗口内按整行细胞重合度对齐主副模型行；
+    - 对对齐行的每一列做标准化比对，凡数值/金额/日期/关键文本存在实质分歧一律置空 '' 并标黄提示双方读数。
+    """
+    if not primary_sheets or not secondary_sheets:
+        return 0
+    conflict_count = 0
+    used_sec_sheets: set = set()
+
+    for p_idx, psh in enumerate(primary_sheets):
+        p_hdrs = psh.get("headers") or []
+        p_rows = psh.get("rows") or []
+        if not p_hdrs or not p_rows:
+            continue
+        ncols = len(p_hdrs)
+
+        # 优先按同下标匹配列数一致的副表，否则找首个未用且同列数的副表
+        matched_ssh = None
+        if p_idx < len(secondary_sheets) and p_idx not in used_sec_sheets and len(secondary_sheets[p_idx].get("headers") or []) == ncols:
+            matched_ssh = secondary_sheets[p_idx]
+            used_sec_sheets.add(p_idx)
+        else:
+            for s_i, cand in enumerate(secondary_sheets):
+                if s_i not in used_sec_sheets and len(cand.get("headers") or []) == ncols:
+                    matched_ssh = cand
+                    used_sec_sheets.add(s_i)
+                    break
+        if matched_ssh is None:
+            continue
+
+        s_rows = matched_ssh.get("rows") or []
+        if len(s_rows) < max(1, int(len(p_rows) * 0.80)):
+            continue
+
+        p_warns = psh.setdefault("warnings", [])
+        existing_warn_pos = {(int(w.get("row", -1)), int(w.get("col", -1))) for w in p_warns}
+        used_s_rows: set = set()
+        same_len = len(p_rows) == len(s_rows)
+
+        for r_i, p_row in enumerate(p_rows):
+            lo = max(0, r_i - 4)
+            hi = min(len(s_rows), r_i + 5)
+            best_si: Optional[int] = None
+            best_score = -1.0
+
+            p_nonempty = [ci for ci in range(ncols) if ci < len(p_row) and str(p_row[ci] or "").strip()]
+            denom = max(1, len(p_nonempty))
+
+            for si in range(lo, hi):
+                if si in used_s_rows:
+                    continue
+                s_row = s_rows[si]
+                s_nonempty = [ci for ci in range(ncols) if ci < len(s_row) and str(s_row[ci] or "").strip()]
+                row_denom = max(denom, len(s_nonempty), 1)
+                eq_cnt = 0
+                for ci in range(ncols):
+                    pv = str(p_row[ci] if ci < len(p_row) else "").strip()
+                    sv = str(s_row[ci] if ci < len(s_row) else "").strip()
+                    if not pv and not sv:
+                        continue
+                    if _general_cells_substantively_equal(pv, sv):
+                        eq_cnt += 1
+                ratio = eq_cnt / row_denom
+                dist = abs(si - r_i)
+                min_req = 0.50 if (same_len and dist == 0) else 0.60
+                if ratio >= min_req:
+                    sc = ratio * 100.0 - dist * 2.5
+                    if sc > best_score:
+                        best_score = sc
+                        best_si = si
+
+            if best_si is None:
+                continue
+            used_s_rows.add(best_si)
+            s_row = s_rows[best_si]
+
+            for ci in range(ncols):
+                pv = str(p_row[ci] if ci < len(p_row) else "").strip()
+                sv = str(s_row[ci] if ci < len(s_row) else "").strip()
+                if not pv and not sv:
+                    continue
+                if not _general_cells_substantively_equal(pv, sv):
+                    if ci < len(p_row):
+                        p_row[ci] = ""
+                    if (r_i, ci) not in existing_warn_pos:
+                        existing_warn_pos.add((r_i, ci))
+                        col_label = str(p_hdrs[ci] or f"列{ci + 1}").strip()
+                        p_warns.append(
+                            {
+                                "row": r_i,
+                                "col": ci,
+                                "reason": f"双模型「{col_label}」分歧（{primary_model}: {pv or '空'} / {secondary_model}: {sv or '空'}），已留空请对照原图确认",
+                            }
+                        )
+                        conflict_count += 1
+
+    return conflict_count
+
+
+def _cross_verify_dual_sheets(
+    primary_sheets: List[Dict[str, Any]],
+    secondary_sheets: List[Dict[str, Any]],
+    primary_model: str,
+    secondary_model: str,
+    is_quotation: bool = True,
+) -> int:
+    """
     双模型逐行逐格交叉核验（「宁愿留空也不瞎填」核心）：
-    - 按价格签名与局部行序精准对齐主副模型识别结果；
-    - 忽略纯空格/大小写/单位别名微差（如 红魔6 vs 红魔 6、1TB vs 1T、16+512尊享版 vs 16+512 尊享版）；
-    - 若主副模型在「型号 / 网络型号 / 容量 / 价格」出现实质分歧（如 16+1TB vs 16+512、8+128 vs 8+256、A80 vs A90 5G），
-      直接将该单元格置空 '' 并写入明确的分歧告警（导出 Excel 自动标黄 + 批注列出双方读数）。
+    - 通用表格（is_quotation=False）：按全列逐格比对全部数值/金额/日期/关键文本列，任何实质分歧置空标黄；
+    - 3C 报价单（is_quotation=True）：按价格签名与局部行序精准对齐，忽略纯空格/大小写/单位别名微差，
+      凡「型号 / 网络型号 / 容量 / 价格」出现实质分歧一律置空 '' 并写入明确分歧告警。
     返回共拦截并留空的实质分歧单元格数。
     """
+    if not is_quotation:
+        return _cross_verify_general_sheets(primary_sheets, secondary_sheets, primary_model, secondary_model)
     # 收集副模型全部有效数据行（带各自列角色）
     sec_entries: List[Dict[str, Any]] = []
     for ssh in secondary_sheets:
@@ -3427,14 +3649,13 @@ def _run_hydrogen_conflict_judge(
         prompt_blocks.append("\n".join(lines))
 
     judge_instruction = (
-        "You are a fast, decisive flagship vision referee verifying specific ambiguous cells in a Chinese quotation/table image. "
+        "You are a fast, high-precision vision referee verifying specific ambiguous cells in an image table (financial statement, invoice, BOM, B2B/3C quotation sheet, schedule, or general Chinese/English table). "
         "Keep reasoning minimal and direct. Two lightweight models disagreed on the cells marked '???' below. "
-        "Locate EACH exact target row in the image using its intact price numbers and PrevRow/NextRow context, read the TRUE cell values directly from the image pixels, and immediately return ONLY the verified cells in `fixes`.\n"
+        "Locate EACH exact target row in the image using its intact neighboring columns and PrevRow/NextRow context, read the TRUE cell values directly from the image pixels, and return ONLY verified cells in `fixes`.\n"
         "STRICT RULES:\n"
-        "1. Vertically merged model / network-code boxes apply to EVERY row inside that horizontal border box. If ONE merged network-code box has 2+ stacked codes (e.g. 'ABR-AL60' over 'ABR-AL90'), join them with a single space ('ABR-AL60 ABR-AL90')—NEVER split across rows.\n"
-        "2. Edition labels written INSIDE the capacity cell (e.g. '12+512' over '先锋版' -> '12+512 先锋版', or '典藏版 12+512', '素皮版 12+1TB') MUST stay inside the capacity column (`容量`), NOT moved into the model column, and NEVER combine two neighboring capacity rows into one cell.\n"
-        "3. Join wrapped lines inside a single cell with a single space (no literal '\\n'). Never output section headers like 'MATE系列' / 'A系列' as a model name.\n"
-        "4. Ignore faint diagonal watermarks. If a cell is genuinely cut off or unreadable in the image, OMIT it from `fixes` instead of guessing.\n\n"
+        "1. Vertically merged left-hand cells apply to EVERY row inside that horizontal border box. If ONE single grid box (with no internal horizontal border) wraps 2+ lines of text/codes, join all lines inside that box with a single space—NEVER split one box across different rows or combine two separate rows into one cell.\n"
+        "2. Preserve exact Chinese/English characters, numbers, currency symbols, decimals, dates, capacities, and codes directly from the pixels. Never output a column header label as a data value.\n"
+        "3. Ignore faint diagonal watermarks. If a cell is genuinely blurry, cut off, or unreadable in the image, OMIT it from `fixes` instead of guessing.\n\n"
         + "\n\n".join(prompt_blocks)
     )
 
@@ -3681,51 +3902,43 @@ def extract_tables_from_image(
 
     if norm_doc_type == "general":
         instruction = (
-            "You are an expert universal document-and-table OCR extraction engine (supporting financial statements, invoices, receipts, inventory sheets, attendance logs, schedules, BOMs, web/ERP screenshots, and general Chinese/English tables). "
-            "CRITICAL: Extract EVERY SINGLE ROW, EVERY COLUMN, and EVERY distinct table visible in this image from top to bottom. "
-            "NEVER omit columns (including remarks/notes/descriptions), NEVER omit summary/subtotal/total rows ('合计', '小计', '总计', 'Total'), NEVER output blank empty rows, and NEVER truncate the output. "
+            "You are an expert universal document-and-table OCR extraction engine (supporting financial statements, ledgers, invoices, receipts, B2B/engineering quotations, inventory/BOM lists, schedules, attendance logs, ERP/web screenshots, and general Chinese/English tables). "
+            "CRITICAL: Extract EVERY SINGLE ROW, EVERY VISIBLE COLUMN, and EVERY distinct table from top to bottom. "
+            "NEVER omit columns (including leftmost category columns and rightmost remark columns), NEVER omit summary/subtotal/total rows ('合计', '小计', '总计', 'Total'), NEVER output blank empty rows, and NEVER truncate the output. "
+            "LEFTMOST COLUMN RETENTION RULE (CRITICAL): Count EVERY visible vertical column in the table grid from left to right. "
+            "The leftmost column header—even if it is a series or category title (such as 'XX系列', '部门', '分类', '项目')—MUST remain `headers[0]` and its cell values MUST be extracted as column 0 in EVERY row. "
+            "NEVER move the leftmost column header into `sheet.name` and start `headers` from column 2, and NEVER merge column 0 and column 1 into a single column! "
             "VISUAL HEADER ANCHOR RULE: If there is a bright RED horizontal divider bar near the top of the image, the strip ABOVE the red bar is a copied visual column-header reference—use it ONLY to keep exact column names and left-to-right column alignment, and put ONLY the data rows BELOW the red bar into `rows`. "
-            "MULTI-TABLE SEPARATION RULE: If the image contains multiple structurally distinct tables (for example an invoice buyer/seller summary block at the top and an itemized line-items table below), output each distinct table as a separate item in `sheets` with a concise Chinese/English `name`. "
-            "MERGED CELLS & TEXT FIDELITY: When a left-hand grouping column is vertically merged across multiple detail rows, repeat that group value onto each corresponding row (EXCEPT summary/total rows like '合计'/'小计', which must keep their own layout). Join wrapped single-cell titles on one line with spaces instead of literal '\\n'. "
-            "NUMBER & CURRENCY FIDELITY: Preserve exact numbers, currency symbols and thousands separators (e.g. '¥1,284,000.00', '$499.50'), percentages ('24.6%'), dates ('2026-11-26'), formulas/ranges, and leading zeros (e.g. '001042'). Ignore diagonal watermarks. "
+            "MULTI-TABLE SEPARATION RULE: If the image contains multiple structurally distinct tables (for example an invoice header block at the top and an itemized table below), output each distinct table as a separate item in `sheets` with a concise `name`. "
+            "MERGED CELLS & TEXT FIDELITY: When a left-hand column cell is vertically merged across multiple detail rows (with no internal horizontal border), repeat that exact cell value onto EVERY corresponding row inside that horizontal border box (EXCEPT summary/total rows like '合计'/'小计', which keep their own layout). "
+            "If a single grid box wraps text across multiple lines, join all lines inside that box with a single space (never emit literal '\\n' in non-remark cells, and never split one box's stacked lines across different rows). "
+            "PIXEL-LEVEL ANTI-HALLUCINATION RULE: Read EVERY character, digit, currency symbol, thousands separator, decimal, percentage, date, leading zero, and code directly from the image pixels—NEVER extrapolate, auto-complete, or guess from neighboring rows! Ignore faint diagonal watermarks. If a cell is genuinely blurry, cut off, or unreadable, output empty string '' instead of guessing. "
             "Put non-tabular page headers, footnotes, or disclaimers into `document_notes`. Set `title` to the main document title visible in the image. "
             "Every row in `rows` MUST have the exact same length as `headers` (use '' for blank cells), and set `col_types` accurately (`text`, `number`, `currency`, `percent`, `date`)."
         )
     else:
         right_col_rule = (
-            "PRICES-ONLY MODE ENABLED (for quotation sheets): Extract ONLY the left identification columns (e.g. '型号', '网络型号', '小型号', '容量/内存') and all numeric price tier columns (e.g. '充新', '靓机', '小花', '大花', '外爆', '内爆可测'). COMPLETELY SKIP long rightmost deduction/remark text columns ('备注', '扣费说明', '扣费项', '蓝光/彩点') to maximize speed and numeric precision. (If this image is NOT a quotation sheet—e.g. a financial report, invoice, or general table—keep ALL columns faithfully.) "
+            "PRICES-ONLY MODE ENABLED (for multi-tier price sheets): Extract ONLY the left identification columns and all numeric price tier columns; SKIP long rightmost remark/deduction text columns. (If this image is a general table such as a financial report, invoice, ledger, or B2B itemized list, keep ALL columns faithfully.) "
             if effective_prices_only
-            else "NEVER omit rightmost remark or deduction columns! Even if the rightmost columns contain dense multi-line Chinese rules (like '绿色-50 / 港澳版-150 / 像头水印-100 / 弹屏-450') or share a merged header ('扣费说明' / '备注'), ALWAYS include them faithfully as dedicated rightmost column(s). "
-        )
-        general_adapt_rule = (
-            "GENERAL MULTI-SCENARIO ADAPTATION: If this image is a general non-quotation table (financial statement, invoice, BOM, inventory, schedule, attendance, ERP screenshot), faithfully keep ALL columns, preserve currency symbols and thousands separators (e.g. '¥1,284,000.00'), preserve all '合计/小计/总计' summary rows, and place structurally distinct tables as separate items in `sheets`. "
-            if norm_doc_type == "auto"
-            else ""
+            else "NEVER omit rightmost remark or deduction columns—ALWAYS extract them faithfully as dedicated rightmost column(s). "
         )
         instruction = (
-            "You are an expert document and quotation-sheet OCR extraction engine. "
-            "CRITICAL: Extract EVERY SINGLE ROW and EVERY table/block visible in this image from the very top to the very bottom. "
-            "NEVER omit rows, NEVER omit price cells, NEVER output empty blank rows, NEVER stop after the first section, and NEVER truncate the output. "
-            + general_adapt_rule
-            + "VISUAL HEADER ANCHOR RULE: If there is a bright RED horizontal divider bar near the top of the image, the strip ABOVE the red bar is a copied visual column-header reference from the top of the sheet—use it ONLY to keep exact column names and left-to-right column alignment, and put ONLY the data rows BELOW the red bar into `rows`. "
-            "EXACT HEADER COUNT RULE: Count EVERY visible column header from left to right and NEVER omit columns such as '小型号', '网络型号', '地区/行货', '网络/WIFI版', or '备注'! For example, Huawei/Honor tablet sheets have 10 columns ('Mate pad Air系列 | 小型号 | 容量 | 充新 | 靓机 | 小花 | 大花 | 外爆 | 内爆可测 | 备注') and iPad sheets have 12 columns ('型号 | 网络型号 | 地区 | 版本 | 容量 | 充新 | 靓机 | 小花 | 大花 | 外爆 | 内爆可测 | 备注'). Every row MUST align 1-to-1 with every header column! "
-            "IMPORTANT: When left-hand columns are nested vertically merged cells (for example a tablet series spanning 8 rows containing multiple '小型号' blocks like 'AST-W00 WIFI' / 'AST-W10 WIFI 柔光版', or an iPad model spanning 12 rows containing '行货' and 'WIFI版' / 'WIFI版 纳米' / '插卡版'), REPEAT EVERY left-hand column value onto EVERY row belonging to its horizontal grid box! "
-            "MERGED NETWORK-CODE CELL RULE (NEVER SPLIT ONE BOX): Treat EVERY single vertically-merged '网络型号'/'小型号'/'具体型号' box (with NO horizontal dividing line inside the cell) as ONE indivisible cell value! When ONE merged box displays 2 or more stacked codes on multiple lines (e.g. 'ABR-AL60' over 'ABR-AL90' for P50 E 4G, 'ABR-AL00' over 'ABR-AL80' for P50 4G, 'BAL-AL00' over 'BAL-AL80' for P50 Pocket 4G, 'HBN-AL10' over 'HBN-AL80', or 'JAD-AL50' over 'JAD-AL60' over '麒麟9000'), NEVER split those lines across different capacity rows! Join ALL lines inside that single box with a single space (e.g. 'ABR-AL60 ABR-AL90', 'BAL-AL00 BAL-AL80') and repeat that EXACT complete string onto EVERY row belonging to that merged box! Only output different codes on different rows when there is an actual horizontal grid border separating them into separate boxes. "
-            "NEVER COPY SECTION HEADER AS MODEL NAME: Repeated green sub-header labels ending in '系列' (such as 'Mate pad系列', 'Mate pad Air系列', 'Pro系列', 'Air系列') are COLUMN HEADERS ONLY—NEVER put them into a data row's model column! When a tall vertically merged model cell starts right below a green 'xxx系列' header and its centered model name (e.g. 'Mate pad Pro 2024年 12.2寸' or 'Mate pad Pro 23年 13.2寸') is printed lower down in the middle of the box, ALWAYS read downward inside that same merged box and fill that real model name onto the top rows too! "
-            "NEVER pull a model name UPWARD from a lower horizontal border box onto orphan rows above the border line! If a row at the very top edge has a blank model cell separated by a dark horizontal border from the model below, leave its model cell empty '' or omit the clipped orphan row rather than assigning the NEXT model's name to it. "
-            "SINGLE-LINE MODEL NAME RULE: NEVER put newline characters or literal '\\n' inside model names, network codes, capacities, or prices! If a model name wraps across two lines inside a narrow cell (for example '15 PRO' over 'MAX', or '荣耀Robot' over 'Phone', or 'MATE XT2' over '非凡大师'), ALWAYS join them on ONE line with a single space ('15 PRO MAX', '荣耀Robot Phone', 'MATE XT2 非凡大师'). "
-            "CAPACITY EDITION SUFFIX RULE: When a capacity cell contains a wrapped edition label (for example '12+512' over '先锋版', or '12+512' over '艺术定制版', or '16+512' over '尊享版'), KEEP that edition label inside the capacity column joined with a single space ('12+512 先锋版')—NEVER move it into the model name column or alter the model's merged box! "
-            "BRAND & WATERMARK PRECISION: Carefully distinguish English letters vs digits in brand names and network codes (e.g. 'iQOO' with letters OO NOT digits 00, 'OPPO', 'ROG', 'A3108', 'A2639', 'PMK110', 'LAP-AL10'). Completely IGNORE faint diagonal watermarks (such as '靓机汇报价单') overlapping numbers or capacities—never attach stray watermark letters to capacities or prices. "
-            "STRICT ANTI-HALLUCINATION RULE FOR CAPACITY & MODEL: Read EVERY SINGLE DIGIT of the capacity column directly from the image pixels (e.g. strictly distinguish '16+512' vs '16+1TB' and '8+256' vs '8+128'—NEVER auto-complete or extrapolate capacities from neighboring rows!). Read EVERY model name strictly from its own row/box—NEVER carry over the previous model name onto a row whose network code ('网络型号'/'具体型号') changed (e.g. do NOT copy 'A70S' onto 'C5560', or '14 PRO MAX' onto 'A2892'). If a cell is genuinely unreadable, output empty string '' instead of guessing! "
-            "Do NOT include repeated sub-table header rows (like '型号 | 容量 | 靓机...') inside `rows`; instead represent each sub-block as an item in `sheets` with its exact `headers`. "
-            "If a sub-table has '-' or blank placeholder columns (for example no highest price tier), KEEP that column slot so all blocks preserve consistent column structure and alignment. "
+            "You are an expert universal visual table-and-quotation OCR extraction engine designed for ALL real-world table images (financial statements, ledgers, invoices, engineering/B2B quotations, inventory/BOM lists, schedules, and multi-vendor 3C price/quotation sheets). "
+            "CRITICAL: Extract EVERY SINGLE ROW, EVERY VISIBLE COLUMN, and EVERY table/block from the very top to the very bottom. "
+            "NEVER omit rows, NEVER omit numeric/price cells, NEVER output empty blank rows, NEVER stop early, and NEVER truncate the output. "
+            "LEFTMOST COLUMN RETENTION RULE (CRITICAL): Count EVERY visible vertical column in the table grid from left to right. "
+            "The leftmost column header—even if it is a series or category title (such as 'XX系列', '型号', '部门', '分类', '项目')—MUST remain `headers[0]` and its cells MUST be extracted as column 0 in EVERY row! "
+            "NEVER move the leftmost column header into `sheet.name` and start `headers` from column 2, and NEVER collapse column 0 and column 1 into a single column! Every row MUST align 1-to-1 with every visible column header. "
+            "VISUAL HEADER ANCHOR RULE: If there is a bright RED horizontal divider bar near the top of the image, the strip ABOVE the red bar is a copied visual column-header reference from the top of the sheet—use it ONLY to keep exact column names and left-to-right column alignment, and put ONLY the data rows BELOW the red bar into `rows`. "
+            "NESTED VERTICALLY MERGED CELLS RULE: When left-hand columns contain vertically merged boxes (including nested multi-level merged boxes spanning multiple rows), repeat EVERY merged box's true text onto EVERY row inside its horizontal grid borders! "
+            "If a tall vertically merged box starts directly below a colored header bar and its label is centered lower down inside that same box, read the real label inside that box and apply it to all rows of that box (NEVER copy the header bar label itself into data rows, and NEVER pull a label across a dark horizontal border from a different box above or below). "
+            "SINGLE-BOX INDIVISIBILITY RULE: Treat EVERY single cell box (with NO internal horizontal dividing line) as ONE indivisible cell value! When ONE cell wraps 2 or more lines of text, model names, or stacked codes, join ALL lines inside that single box with a single space (no literal '\\n' in non-remark columns) and repeat that complete value on every row of that box—NEVER split stacked lines across different rows, and NEVER merge two separate rows into one cell. "
+            "KEEP EDITION/SPEC LABELS IN THEIR OWN COLUMN: Keep every text token strictly inside the visual column where it is printed (for example edition suffixes printed inside a capacity/spec cell stay in that column; never shift tokens between adjacent columns). "
+            "GENERAL & SUMMARY TABLE FIDELITY: Preserve exact Chinese/English characters verbatim (never substitute lookalike characters and never translate), preserve currency symbols, thousands separators, percentages, dates, range strings, leading zeros, and all '合计/小计/总计' summary rows. Represent structurally distinct tables or repeated sub-header blocks as items in `sheets` with their exact `headers` (do NOT mix repeated header rows into `rows`). Keep '-' or blank placeholder columns so column counts stay aligned. "
+            "STRICT PIXEL-LEVEL ANTI-HALLUCINATION RULE: Read EVERY digit, letter, code, capacity, and Chinese character directly from the image pixels—NEVER auto-complete, extrapolate, or carry over a value across a horizontal grid border when the adjacent code/identifier changed! Completely ignore faint diagonal background watermarks. If a cell is genuinely blurry, clipped, or unreadable, output empty string '' instead of guessing. "
             + right_col_rule
-            + "Preserve EVERY Chinese character verbatim with 100% precision (e.g. '高保充新-全套', '不看保修', '不需保修', '在保', '充新', '靓机', '小靓机', '小花', '大花', '外爆', '内爆可测', '网络型号', '蓝光/彩点', '扣费说明', '扣费项', '备注扣费项', '电芯'). NEVER substitute lookalike Chinese characters and NEVER translate titles or section names into English. "
-            "Set `title` to the main quotation or document header visible in the image (e.g. '苹果行货 过保机 2026-11-25上午 回收报价'). "
-            "Put top/edge vendor rules, validity notices, disclaimers, AND any top condition-definition legend table (like '成色说明 / 等级说明 / 外屏 / 边框背板 / 内屏显示') into `document_notes`—NEVER extract that condition-definition legend table as a sheet in `sheets` when phone/tablet price rows exist! "
-            "Preserve exact text, model names, capacities (both Apple '128'/'256'/'512'/'1T' and Android '12+256'/'16+512'/'16+1TB'), numbers, currency formats (e.g. '¥1,284,000.00'), range strings (e.g. '3200-3300'), '+50', and leading zeros (e.g. '001042'). "
-            "Every row in `rows` MUST have the exact same number of elements as `headers` (use empty string '' for blank cells). "
-            "Set `col_types` accurately for each column (`text`, `number`, `currency`, `percent`, `date`)."
+            + "Set `title` to the main document title visible in the image. Put non-tabular page notices, rules, disclaimers, or top legend/grade-definition mini-tables (when main data rows exist below) into `document_notes` rather than mixing them into data rows. "
+            "Every row in `rows` MUST have the exact same length as `headers` (use '' for blank cells), and set `col_types` accurately (`text`, `number`, `currency`, `percent`, `date`)."
         )
     if custom_hint.strip():
         instruction += f"\nAdditional user hint: {custom_hint.strip()}"
@@ -3928,7 +4141,9 @@ def extract_tables_from_image(
                 raw_sheets, sec_raw = sec_raw, raw_sheets
                 verify_pri_model, verify_sec_model = secondary_model_used, used_model
 
-        dual_conflicts = _cross_verify_dual_sheets(raw_sheets, sec_raw, verify_pri_model, verify_sec_model)
+        dual_conflicts = _cross_verify_dual_sheets(
+            raw_sheets, sec_raw, verify_pri_model, verify_sec_model, is_quotation=any_quote
+        )
         dual_verified = True
 
     # 无论双模型一致还是单模型降级：先零成本拆回连续多行同款粘连容量，对不上行数则标黄交由 Hydrogen 看图复核
@@ -3990,7 +4205,9 @@ def extract_tables_from_image(
         elif hydrogen_status == "timeout":
             notice_txt += " · Hydrogen 旗舰复核超时（残余分歧已标黄）"
         elif hydrogen_status == "error":
-            notice_txt += " · Hydrogen 旗舰通道暂忙（残余分歧已标黄）"
+            err_hint = _summarize_judge_error(hydrogen_detail)
+            suffix = f"：{err_hint}" if err_hint else ""
+            notice_txt += f" · Hydrogen 旗舰通道暂忙{suffix}（残余分歧已标黄）"
         normalized["notice"] = notice_txt
     elif used_model != primary_model:
         normalized["notice"] = f"主模型高峰限流，已自动切换 {used_model} 完成识别（{mode_tag}）"
