@@ -928,6 +928,7 @@ async def extract_single_slice(
             dual_verify=dual_verify,
             hydrogen_judge=hydrogen_judge,
             dict_precheck_fn=_make_dict_precheck_fn(session) if dual_verify else None,
+            slice_index=slice_index,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=_ocr_error_status_code(str(exc)), detail=str(exc))

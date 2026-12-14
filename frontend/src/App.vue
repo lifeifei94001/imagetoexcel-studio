@@ -1547,6 +1547,18 @@ function isRateLimitRpmError(err: unknown): boolean {
   return msg.includes("rpm") || msg.includes("429") || msg.includes("速率限制") || msg.includes("限流");
 }
 
+function summarizeFluctuationReason(err: unknown): string {
+  const raw = extractApiError(err);
+  const low = raw.toLowerCase();
+  if (isRateLimitRpmError(err)) return "触发每分钟限速(429)";
+  if (raw.includes("返回空表格") || raw.includes("空表格")) return "模型返回空表格";
+  if (raw.includes("截断") || low.includes("incomplete")) return "模型输出截断";
+  if (raw.includes("安全策略拦截") || low.includes("safety")) return "触发安全过滤";
+  if (low.includes("503") || low.includes("502") || low.includes("504") || raw.includes("拥堵")) return "上游503高峰拥堵";
+  if (raw.includes("超时") || low.includes("timeout") || raw.includes("耗时上限")) return "识别响应超时";
+  return "网络或模型波动";
+}
+
 async function finalizeJobWithRetry(jobUid: string) {
   let lastFinErr: unknown = null;
   for (let attempt = 1; attempt <= 2; attempt++) {
@@ -1782,7 +1794,8 @@ async function runBatchIndices(
           const targetFile = slices[0] || qItem.file;
           let res: Awaited<ReturnType<typeof processBatchJobItem>> | null = null;
           let lastSingleErr: unknown = null;
-          const maxSingleAttempts = 4;
+          let lastSingleReason = "";
+          const maxSingleAttempts = 3;
 
           for (let attempt = 1; attempt <= maxSingleAttempts; attempt++) {
             if (signal.aborted || stopRequested.value) throw new TaskAbortedError();
@@ -1791,8 +1804,8 @@ async function runBatchIndices(
             if (attempt > 1) {
               setItemProgressMsg(
                 dualVerify.value && !useDual
-                  ? `高峰限流，已自动降级单模型保底重试 (${attempt}/${maxSingleAttempts})...`
-                  : `遇网络或限流波动，冷却后自动重试 (${attempt}/${maxSingleAttempts})...`
+                  ? `持续${lastSingleReason || "模型波动"}，切换单模型+强视觉保底重试 (${attempt}/${maxSingleAttempts})...`
+                  : `${lastSingleReason || "模型波动"}，冷却后自动重试 (${attempt}/${maxSingleAttempts})...`
               );
             }
             try {
@@ -1831,14 +1844,15 @@ async function runBatchIndices(
                 }
               }
               lastSingleErr = err;
+              lastSingleReason = summarizeFluctuationReason(err);
               if (isFatalNonRetryableError(err) || attempt >= maxSingleAttempts) {
                 throw err;
               }
               const waitMs = isRateLimitRpmError(err)
-                ? [0, 10000, 20000, 30000][attempt] || 20000
-                : [0, 3500, 7000, 12000][attempt] || 6000;
+                ? [0, 10000, 20000][attempt] || 20000
+                : [0, 2500, 5000][attempt] || 5000;
               setItemProgressMsg(
-                `触发限流或波动，冷却 ${Math.round(waitMs / 1000)} 秒后自动重试 (${attempt + 1}/${maxSingleAttempts})...`
+                `${lastSingleReason}，冷却 ${Math.round(waitMs / 1000)} 秒后自动重试 (${attempt + 1}/${maxSingleAttempts})...`
               );
               await workerSleep(waitMs, signal);
             }
@@ -1905,7 +1919,8 @@ async function runBatchIndices(
 
           const runOneSlice = async (sIdx: number, hintStr: string): Promise<Record<string, unknown>> => {
             let lastSliceErr: unknown = null;
-            const maxAttempts = 4;
+            let lastSliceReason = "";
+            const maxAttempts = 3;
             for (let attempt = 1; attempt <= maxAttempts; attempt++) {
               if (imageAborted || signal.aborted || stopRequested.value) {
                 throw new TaskAbortedError();
@@ -1918,11 +1933,11 @@ async function runBatchIndices(
                 );
               } else if (dualVerify.value && !useDualForSlice) {
                 setItemProgressMsg(
-                  `第 ${sIdx + 1}/${slices.length} 段持续限流，自动降级单模型保底重试 (${attempt}/${maxAttempts})...`
+                  `第 ${sIdx + 1}/${slices.length} 段${lastSliceReason || "持续波动"}，切换单模型+强视觉保底重试 (${attempt}/${maxAttempts})...`
                 );
               } else {
                 setItemProgressMsg(
-                  `第 ${sIdx + 1}/${slices.length} 段遇模型波动，冷却重试 (${attempt}/${maxAttempts})...`
+                  `第 ${sIdx + 1}/${slices.length} 段${lastSliceReason || "遇模型波动"}，冷却重试 (${attempt}/${maxAttempts})...`
                 );
               }
               try {
@@ -1940,6 +1955,7 @@ async function runBatchIndices(
                   hydrogenJudge: false,
                   signal,
                 });
+                const isEmptyFooterSlice = Boolean(res.empty_non_table_slice);
                 const rawSheetsArr = Array.isArray(res.raw_sheets)
                   ? (res.raw_sheets as Array<{ warnings?: unknown[] }>)
                   : [];
@@ -1947,7 +1963,7 @@ async function runBatchIndices(
                   (acc, sh) => acc + (Array.isArray(sh?.warnings) ? sh.warnings.length : 0),
                   0
                 );
-                if (useDualForSlice && hydrogenJudge.value && unresolvedCnt > 0 && !signal.aborted) {
+                if (!isEmptyFooterSlice && useDualForSlice && hydrogenJudge.value && unresolvedCnt > 0 && !signal.aborted) {
                   setItemProgressMsg(
                     `第 ${sIdx + 1}/${slices.length} 段检出 ${unresolvedCnt} 处分歧，正在调用 Hydrogen 旗舰看图复核...`
                   );
@@ -1973,7 +1989,9 @@ async function runBatchIndices(
                 }
                 completedSlices++;
                 setItemProgressMsg(
-                  `${seamTag}分 ${slices.length} 段${anchorTag}，${dualVerify.value ? "匀速核验" : "提取进度"} (${completedSlices}/${slices.length})...`
+                  isEmptyFooterSlice
+                    ? `第 ${sIdx + 1}/${slices.length} 段确认无表格行（页脚已跳过，进度 ${completedSlices}/${slices.length}）...`
+                    : `${seamTag}分 ${slices.length} 段${anchorTag}，${dualVerify.value ? "匀速核验" : "提取进度"} (${completedSlices}/${slices.length})...`
                 );
                 await saveSliceResultToCheckpoint(sIdx, res, hintStr);
                 // 双模型匀速节拍保护：用 Web Worker 抗降频计时器补足 4.5s 周期
@@ -1996,16 +2014,17 @@ async function runBatchIndices(
                   }
                 }
                 lastSliceErr = err;
+                lastSliceReason = summarizeFluctuationReason(err);
                 if (isFatalNonRetryableError(err)) {
                   throw err;
                 }
                 if (attempt < maxAttempts) {
                   const isRpm = isRateLimitRpmError(err);
                   const waitMs = isRpm
-                    ? [0, 10000, 20000, 30000][attempt] || 20000
-                    : [0, 3500, 7000, 12000][attempt] || 7000;
+                    ? [0, 10000, 20000][attempt] || 20000
+                    : [0, 2500, 5000][attempt] || 5000;
                   setItemProgressMsg(
-                    `第 ${sIdx + 1}/${slices.length} 段${isRpm ? "触发每分钟限速(429)" : "遇模型波动"}，冷却 ${Math.round(waitMs / 1000)} 秒后续跑 (${attempt + 1}/${maxAttempts})...`
+                    `第 ${sIdx + 1}/${slices.length} 段${lastSliceReason}，冷却 ${Math.round(waitMs / 1000)} 秒后续跑 (${attempt + 1}/${maxAttempts})...`
                   );
                   await workerSleep(waitMs, signal);
                 }

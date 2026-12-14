@@ -80,6 +80,8 @@ TABLE_EXTRACTION_SCHEMA: Dict[str, Any] = {
 # 旗舰第三裁决模型链：优先使用 gemini-4-hydrogen；遇 503 高峰拥堵先换 Key 退避重试，仍不可用/RPD 耗尽时自动无缝降级到独立第三免费视觉 Flash 模型（与 3.5/3.1 Flash Lite 独立）
 HYDROGEN_JUDGE_MODEL = "gemini-4-hydrogen"
 CONFLICT_JUDGE_FALLBACK_MODELS = ("gemini-3.8-flash", "gemini-2.5-flash")
+# 主提取双轻量模型全败/破死循环仍失败时的强视觉保底阶梯链（平时正常双 Flash Lite 成功 0 额外消耗）
+STRONG_EXTRACTION_FALLBACK_MODELS = ("gemini-3.8-flash", "gemini-2.5-flash", "gemini-4-hydrogen")
 
 CONFLICT_JUDGE_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -2608,15 +2610,26 @@ def merge_quotation_slices(
         if n and n not in notes_parts:
             notes_parts.append(n)
 
-    # 先基于所有切片综合判定是否为报价单（避免通用长表误用报价单模糊去重）
-    all_slice_sheets = [sh for sr in slice_results for sh in (sr.get("raw_sheets") or sr.get("sheets") or [])]
+    skipped_empty_slices: List[int] = []
+    data_slices: List[Dict[str, Any]] = []
+    for s_pos, sr in enumerate(slice_results, 1):
+        if sr.get("empty_non_table_slice"):
+            skipped_empty_slices.append(s_pos)
+            continue
+        data_slices.append(sr)
+
+    if not data_slices:
+        data_slices = list(slice_results)
+
+    # 先基于所有有效切片综合判定是否为报价单（避免通用长表误用报价单模糊去重）
+    all_slice_sheets = [sh for sr in data_slices for sh in (sr.get("raw_sheets") or sr.get("sheets") or [])]
     is_quote_doc = any(
         _is_quotation_sheet(sh.get("headers") or [], sh.get("rows") or [], quote_title or sh.get("name", ""), doc_type)
         for sh in all_slice_sheets
     )
 
     combined_raw_sheets: List[Dict[str, Any]] = []
-    for sr in slice_results:
+    for sr in data_slices:
         for sh in (sr.get("raw_sheets") or sr.get("sheets") or []):
             sh_copy = json.loads(json.dumps(sh))
             if not combined_raw_sheets:
@@ -2710,7 +2723,7 @@ def merge_quotation_slices(
     suggest_split = _should_keep_multi_sheets_separate(combined_raw_sheets, doc_type=doc_type)
     detected_doc_type = "quotation" if is_quote_doc else "general"
 
-    last_res = slice_results[-1]
+    last_res = data_slices[-1]
     plain_lines = []
     if merged_sheet.get("headers"):
         plain_lines.append(" | ".join(merged_sheet["headers"]))
@@ -2718,10 +2731,20 @@ def merge_quotation_slices(
         for r in merged_sheet.get("rows") or []:
             plain_lines.append(" | ".join(r))
 
-    total_hydrogen_fixed = sum(int(sr.get("hydrogen_fixed_count") or 0) for sr in slice_results)
-    total_dict_precheck = sum(int(sr.get("dict_precheck_fixed_count") or 0) for sr in slice_results)
-    hydrogen_statuses = [str(sr.get("hydrogen_status") or "") for sr in slice_results if sr.get("hydrogen_status")]
-    hydrogen_err_details = [str(sr.get("hydrogen_detail") or "").strip() for sr in slice_results if sr.get("hydrogen_detail")]
+    total_hydrogen_fixed = sum(int(sr.get("hydrogen_fixed_count") or 0) for sr in data_slices)
+    total_dict_precheck = sum(int(sr.get("dict_precheck_fixed_count") or 0) for sr in data_slices)
+    hydrogen_statuses = [str(sr.get("hydrogen_status") or "") for sr in data_slices if sr.get("hydrogen_status")]
+    hydrogen_err_details = [str(sr.get("hydrogen_detail") or "").strip() for sr in data_slices if sr.get("hydrogen_detail")]
+
+    dual_engines = [str(sr.get("engine") or "").strip() for sr in data_slices if "×" in str(sr.get("engine") or "")]
+    single_fallback_slices: List[Tuple[int, str]] = []
+    for s_pos, sr in enumerate(slice_results, 1):
+        if sr.get("empty_non_table_slice"):
+            continue
+        eng = str(sr.get("engine") or DEFAULT_GEMINI_MODEL).strip()
+        if sr.get("single_model_fallback") or (dual_engines and "×" not in eng):
+            single_fallback_slices.append((s_pos, eng))
+
     notice_str = (
         f"长图已分 {len(slice_results)} 段高清切片提取并去重合并"
         f"（共 {len(merged_sheet.get('rows') or [])} 行 · {'报价单模式' if is_quote_doc else '通用表格模式'}）"
@@ -2738,6 +2761,20 @@ def merge_quotation_slices(
         err_hint = _summarize_judge_error(hydrogen_err_details[0]) if hydrogen_err_details else ""
         suffix = f"：{err_hint}" if err_hint else ""
         notice_str += f" · Hydrogen 旗舰通道暂忙{suffix}（残余分歧已标黄）"
+    if single_fallback_slices:
+        seg_str = "、".join(f"第{idx}段" for idx, _ in single_fallback_slices)
+        mod_str = "/".join(dict.fromkeys(m for _, m in single_fallback_slices))
+        notice_str += f" · ⚠️ 其中{seg_str}由 {mod_str} 单模型保底（未双核验，建议抽查）"
+    if skipped_empty_slices:
+        skip_str = "、".join(f"第{idx}段" for idx in skipped_empty_slices)
+        notice_str += f" · 已自动跳过{skip_str}纯非表格页脚"
+
+    if dual_engines and single_fallback_slices:
+        merged_engine = f"{dual_engines[0]} (+单核保底)"
+    elif dual_engines:
+        merged_engine = dual_engines[0]
+    else:
+        merged_engine = str(last_res.get("engine") or DEFAULT_GEMINI_MODEL)
 
     return {
         "title": quote_title,
@@ -2747,12 +2784,13 @@ def merge_quotation_slices(
         "merged_sheet": merged_sheet,
         "sheets": [merged_sheet] if (merge_per_image and not suggest_split) else combined_raw_sheets,
         "plain_text": "\n".join(plain_lines),
-        "engine": last_res.get("engine", DEFAULT_GEMINI_MODEL),
+        "engine": merged_engine,
         "is_demo": bool(last_res.get("is_demo", False)),
         "detected_doc_type": detected_doc_type,
         "suggest_split_sheets": suggest_split,
         "hydrogen_fixed_count": total_hydrogen_fixed,
         "dict_precheck_fixed_count": total_dict_precheck,
+        "single_model_fallback": bool(single_fallback_slices),
         "notice": notice_str,
     }
 
@@ -2778,22 +2816,91 @@ def _parse_model_json(text_out: str) -> Dict[str, Any]:
 
 
 def _summarize_judge_error(detail: str) -> str:
-    """将第三模型复核失败详情压缩为简短可读状态（不含任何密钥）。"""
+    """将第三模型复核失败详情压缩为简短可读中文状态（不含任何密钥）。"""
     s = str(detail or "").strip()
     if not s:
         return ""
     low = s.lower()
-    if "503" in low or "high demand" in low or "unavailable" in low:
+    if "今日额度(rpd)" in low or "rpd" in low:
+        return "今日额度(RPD)已耗尽"
+    if "返回空表格(0行)" in s or "返回空表格" in s:
+        return "返回空表格(0行)"
+    if "安全策略拦截" in s or "safety" in low or "blocked" in low:
+        return "安全策略拦截"
+    if "截断" in s or "max_tokens" in low or "incomplete" in low:
+        return "输出截断"
+    if "503" in low or "502" in low or "504" in low or "500" in low or "high demand" in low or "unavailable" in low:
         return "上游503拥堵"
-    if "404" in low or "not found" in low or "not supported" in low:
+    if "404" in low or "not found" in low or "not supported" in low or "模型不可用" in s:
         return "模型不可用"
     if "400" in low or "invalid" in low:
         return "参数不兼容"
-    if "429" in low or "rpm" in low:
+    if "429" in low or "rpm" in low or "速率限制" in s:
         return "RPM限流"
-    if "超时" in s or "timeout" in low or "预算不足" in s:
+    if "超时" in s or "timeout" in low or "预算不足" in s or "耗时上限" in s:
         return "复核超时"
-    return s[:24]
+    if "解析异常" in s or "json" in low:
+        return "返回结构异常"
+    if "返回空文本" in s:
+        return "返回空文本"
+    return s[:28]
+
+
+def _summarize_ocr_error_tag(detail: str) -> str:
+    """将主提取模型波动/失败详情压缩为简短中文状态（供重试与报错透传）。"""
+    tag = _summarize_judge_error(detail)
+    return "响应超时" if tag == "复核超时" else tag
+
+
+def _diagnose_empty_interactions_response(raw_json: Dict[str, Any]) -> str:
+    """分析 Interactions API 返回空文本的真实原因，区分安全拦截、输出截断与普通空响应。"""
+    if not isinstance(raw_json, dict):
+        return "返回空文本"
+    parts: List[str] = []
+    for k in ("status", "finish_reason", "block_reason", "error"):
+        val = raw_json.get(k)
+        if val:
+            parts.append(str(val))
+    for step in (raw_json.get("steps") or []):
+        if isinstance(step, dict):
+            for k in ("status", "finish_reason", "block_reason", "error"):
+                if step.get(k):
+                    parts.append(str(step.get(k)))
+    for out in (raw_json.get("outputs") or []):
+        if isinstance(out, dict):
+            for k in ("status", "finish_reason", "block_reason", "error"):
+                if out.get(k):
+                    parts.append(str(out.get(k)))
+    for cand in (raw_json.get("candidates") or []):
+        if isinstance(cand, dict):
+            for k in ("finishReason", "finish_reason", "blockReason"):
+                if cand.get(k):
+                    parts.append(str(cand.get(k)))
+    joined = " ".join(parts).lower()
+    if any(tok in joined for tok in ("safety", "blocked", "prohibited", "policy", "recitation")):
+        return "安全策略拦截"
+    if any(tok in joined for tok in ("max_tokens", "max_output", "incomplete", "length")):
+        return "输出超长被截断"
+    return "返回空文本"
+
+
+def _sheets_have_rows(parsed_obj: Any) -> bool:
+    if not isinstance(parsed_obj, dict):
+        return False
+    sheets_val = parsed_obj.get("sheets")
+    return isinstance(sheets_val, list) and any(
+        isinstance(s, dict) and isinstance(s.get("rows"), list) and len(s["rows"]) > 0
+        for s in sheets_val
+    )
+
+
+def _is_clean_empty_table_err(err: str) -> bool:
+    return "返回空表格(0行)" in str(err or "")
+
+
+def _is_model_unavailable_err(err: str) -> bool:
+    low = str(err or "").lower()
+    return any(tok in low for tok in ("http 404", "not found", "not supported", "unknown model", "不可用 (http 404)"))
 
 
 def _norm_compare_token(val: str) -> str:
@@ -2842,9 +2949,12 @@ def _call_single_gemini_model(
     deadline: Optional[float] = None,
     api_keys: Optional[List[str]] = None,
     response_schema: Optional[Dict[str, Any]] = None,
+    temperature: float = 0.0,
+    allow_empty_sheets: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], str, bool]:
     """
-    调用单个 Gemini 模型（锁定 temperature=0.0 降低随机幻觉，支持多 Key 自动轮换、400 参数能力缓存与 RPM/RPD 精准区分）。
+    调用单个 Gemini 模型（默认 temperature=0.0，破死循环重试时支持微调温度与分辨率；
+    支持多 Key 自动轮换、5xx 瞬时拥堵换 Key、400 参数能力缓存与 RPM/RPD 精准区分）。
     严格受 deadline 墙钟预算约束，杜绝超时撞穿 Vercel 60s 导致 Cloudflare 520。
     返回 (parsed_dict_or_None, error_msg, is_fatal_auth_or_4xx)。
     """
@@ -2894,12 +3004,12 @@ def _call_single_gemini_model(
             },
         }
         if not _API_REJECTS_GEN_CONFIG:
-            payload["generation_config"] = {"temperature": 0.0}
+            payload["generation_config"] = {"temperature": float(temperature)}
 
         try:
             t_pair = _effective_timeout()
             if t_pair is None:
-                return None, last_err or f"Gemini 模型 {model_name} 接近单次安全耗时上限，已快速中止交由重试", False
+                return None, last_err or f"Gemini 模型 {model_name} 接近单次安全耗时上限", False
             resp = requests.post(
                 GEMINI_INTERACTIONS_URL,
                 json=payload,
@@ -2929,11 +3039,11 @@ def _call_single_gemini_model(
                     break
                 t_pair = _effective_timeout()
                 if t_pair is None:
-                    return None, last_err or f"Gemini 模型 {model_name} 接近单次安全耗时上限，已快速中止交由重试", False
+                    return None, last_err or f"Gemini 模型 {model_name} 接近单次安全耗时上限", False
                 resp = requests.post(GEMINI_INTERACTIONS_URL, json=payload, headers=req_headers, timeout=t_pair)
         except requests.RequestException as exc:
             all_auth_failed = False
-            last_err = f"连接 Gemini 视觉识别服务超时或网络异常：{type(exc).__name__}"
+            last_err = f"连接 Gemini 模型 {model_name} 超时或网络异常({type(exc).__name__})"
             continue
 
         if resp.status_code in (401, 403):
@@ -2955,7 +3065,7 @@ def _call_single_gemini_model(
                 )
             else:
                 _mark_key_cooldown(active_key, model_name, 25.0)
-                last_err = f"Google API 触发每分钟速率限制(RPM 429，模型 {model_name})，系统将冷却后自动重试。"
+                last_err = f"Google API 触发每分钟速率限制(RPM 429，模型 {model_name})"
             # 若还有其它备用 Key 且剩余预算充足，立即无感切换下一把 Key！
             if key_idx < len(ordered_keys) - 1 and (deadline is None or (deadline - time.monotonic()) >= 8.0):
                 continue
@@ -2963,8 +3073,20 @@ def _call_single_gemini_model(
 
         if resp.status_code in (500, 502, 503, 504):
             err_preview = _redact_keys(resp.text[:240], key_pool)
-            last_err = f"Gemini 模型 {model_name} 暂不可用 (HTTP {resp.status_code})：{err_preview}"
+            _mark_key_cooldown(active_key, model_name, 12.0)
+            last_err = f"Gemini 模型 {model_name} 上游拥堵 (HTTP {resp.status_code})：{err_preview}"
+            # 存在健康备用 Key 且预算充足时，立即换 Key 重试 1 次避免整轮白费
+            if key_idx < len(ordered_keys) - 1 and (deadline is None or (deadline - time.monotonic()) >= 10.0):
+                continue
             return None, last_err, False
+
+        if resp.status_code == 404 or any(
+            tok in resp.text.lower() for tok in ("not found", "not supported", "unknown model")
+        ):
+            err_preview = _redact_keys(resp.text[:200], key_pool)
+            for k_item in key_pool:
+                _mark_key_cooldown(k_item, model_name, 3600.0)
+            return None, f"Gemini 模型 {model_name} 不可用 (HTTP {resp.status_code})：{err_preview}", False
 
         if resp.status_code != 200:
             err_preview = _redact_keys(resp.text[:240], key_pool)
@@ -2973,19 +3095,25 @@ def _call_single_gemini_model(
         try:
             raw_json = resp.json()
             text_out = _extract_text_from_interactions_response(raw_json).strip()
-            candidate_parsed = _parse_model_json(text_out)
+            if not text_out:
+                diag = _diagnose_empty_interactions_response(raw_json)
+                return None, f"Gemini 模型 {model_name} {diag}", False
+            try:
+                candidate_parsed = _parse_model_json(text_out)
+            except json.JSONDecodeError:
+                cleaned_out = re.sub(r"^```(?:json)?\s*|\s*```$", "", text_out, flags=re.IGNORECASE | re.DOTALL).strip()
+                if cleaned_out.startswith("{") and not cleaned_out.endswith("}"):
+                    return None, f"Gemini 模型 {model_name} JSON输出截断", False
+                return None, f"Gemini 模型 {model_name} 返回结构解析异常(JSONDecodeError)", False
             if response_schema is not None:
                 return candidate_parsed, "", False
-            sheets_val = candidate_parsed.get("sheets")
-            has_rows = isinstance(sheets_val, list) and any(
-                isinstance(s, dict) and isinstance(s.get("rows"), list) and len(s["rows"]) > 0
-                for s in sheets_val
-            )
-            if not has_rows:
-                return None, f"Gemini 模型 {model_name} 返回空表格，正在切换模型重试", False
+            if not _sheets_have_rows(candidate_parsed):
+                if allow_empty_sheets and isinstance(candidate_parsed, dict):
+                    return candidate_parsed, "", False
+                return None, f"Gemini 模型 {model_name} 返回空表格(0行)", False
             return candidate_parsed, "", False
         except Exception as exc:
-            return None, f"Gemini 模型 {model_name} 返回结构解析异常（{type(exc).__name__}），正在自动重试", False
+            return None, f"Gemini 模型 {model_name} 返回结构解析异常({type(exc).__name__})", False
 
     return None, last_err or f"Gemini 模型 {model_name} 暂时不可用", False
 
@@ -3860,6 +3988,7 @@ def extract_tables_from_image(
     dual_verify: bool = False,
     hydrogen_judge: bool = True,
     dict_precheck_fn: Optional[Any] = None,
+    slice_index: int = 0,
 ) -> Dict[str, Any]:
     """
     核心图像表格提取函数（双模式自适应 + 双模型并发交叉核验 + 高可靠加固版）：
@@ -3956,16 +4085,64 @@ def extract_tables_from_image(
     secondary_model_used = ""
     last_error = ""
 
-    # 严格控制单次请求墙钟预算（单图内联开启 Hydrogen 复核时放宽至 52s 以免截断深度思考；普通切片保持 38s）
-    wall_deadline = time.monotonic() + (52.0 if (dual_verify and hydrogen_judge) else 38.0)
+    # 严格控制单次请求墙钟预算（在 Vercel 60s 上限内留足安全缓冲：内联 Hydrogen 52s，切片/单图 46s 给破死循环与强模型保底留出余量）
+    wall_deadline = time.monotonic() + (52.0 if (dual_verify and hydrogen_judge) else 46.0)
+    single_model_fallback = False
+    fallback_reason = ""
+    attempt_errors: List[str] = []
+    empty_non_table_confirmed = False
+    empty_non_table_notes = ""
+
+    def _record_err(m_name: str, err_txt: str) -> None:
+        if not err_txt:
+            return
+        tag = _summarize_ocr_error_tag(err_txt)
+        label = f"{m_name} {tag}".strip()
+        if label and label not in attempt_errors:
+            attempt_errors.append(label)
+
+    def _try_strong_rescue_chain(allow_confirm_empty: bool) -> Tuple[Optional[Dict[str, Any]], str, bool]:
+        """双轻量模型均失败后，按健康冷却池依次升级强视觉模型保底（3.8-flash -> 2.5-flash -> 4-hydrogen）。"""
+        for strong_m in STRONG_EXTRACTION_FALLBACK_MODELS:
+            if not _has_healthy_key_for_model(api_keys, strong_m):
+                continue
+            rem_now = wall_deadline - time.monotonic()
+            if rem_now < 6.0:
+                break
+            req_t = min(18, max(5, int(rem_now - 1.0)))
+            s_parsed, s_err, s_fatal = _call_single_gemini_model(
+                strong_m,
+                instruction,
+                b64_data,
+                mime_type,
+                headers,
+                api_key,
+                req_t,
+                "high",
+                wall_deadline,
+                api_keys,
+                temperature=0.0,
+                allow_empty_sheets=allow_confirm_empty,
+            )
+            if s_parsed is not None:
+                if _sheets_have_rows(s_parsed):
+                    return s_parsed, strong_m, False
+                if allow_confirm_empty:
+                    return s_parsed, strong_m, True
+                _record_err(strong_m, f"{strong_m} 返回空表格(0行)")
+                continue
+            _record_err(strong_m, s_err)
+            if s_fatal:
+                raise RuntimeError(s_err)
+        return None, "", False
 
     # 双模型并发交叉核验（3.5-flash-lite ∥ 3.1-flash-lite，并发耗时约等于单模型，几乎不增等待时间）
     if dual_verify and mode == "excel":
         m1 = candidate_models[0]
         m2 = next((c for c in candidate_models[1:] if c != m1), "gemini-3.1-flash-lite" if m1 != "gemini-3.1-flash-lite" else "gemini-3.5-flash-lite")
         with ThreadPoolExecutor(max_workers=2) as pool:
-            f1 = pool.submit(_call_single_gemini_model, m1, instruction, b64_data, mime_type, headers, api_key, 22, target_resolution, wall_deadline, api_keys)
-            f2 = pool.submit(_call_single_gemini_model, m2, instruction, b64_data, mime_type, headers, api_key, 22, target_resolution, wall_deadline, api_keys)
+            f1 = pool.submit(_call_single_gemini_model, m1, instruction, b64_data, mime_type, headers, api_key, 20, target_resolution, wall_deadline, api_keys)
+            f2 = pool.submit(_call_single_gemini_model, m2, instruction, b64_data, mime_type, headers, api_key, 20, target_resolution, wall_deadline, api_keys)
             p1, err1, fatal1 = f1.result()
             p2, err2, fatal2 = f2.result()
 
@@ -3974,54 +4151,201 @@ def extract_tables_from_image(
             used_model = m1
             secondary_parsed = p2
             secondary_model_used = m2
-        elif p1 is not None:
-            parsed = p1
-            used_model = m1
-        elif p2 is not None:
-            parsed = p2
-            used_model = m2
+        elif (p1 is not None) != (p2 is not None):
+            # 单边成功、另一边波动：若剩余预算充足则自动补位 1 次尽量保住双模型交叉核验；补位失败再透明降级单核保底
+            ok_parsed, ok_model = (p1, m1) if p1 is not None else (p2, m2)
+            fail_model, fail_err, fail_fatal = (m2, err2, fatal2) if p1 is not None else (m1, err1, fatal1)
+            parsed = ok_parsed
+            used_model = ok_model
+            _record_err(fail_model, fail_err)
+
+            rem_sec = wall_deadline - time.monotonic()
+            comp_done = False
+            if not fail_fatal and rem_sec >= 11.0:
+                fail_hard = any(k in (fail_err or "") for k in ("今日额度(RPD)", "503", "502", "504", "不可用", "404"))
+                if fail_hard:
+                    comp_model = next(
+                        (cm for cm in ("gemini-3.8-flash", "gemini-2.5-flash") if cm != ok_model and _has_healthy_key_for_model(api_keys, cm)),
+                        fail_model,
+                    )
+                    comp_temp = 0.0 if comp_model != fail_model else 0.1
+                else:
+                    comp_model = fail_model
+                    comp_temp = 0.1
+                comp_p, comp_err, _ = _call_single_gemini_model(
+                    comp_model,
+                    instruction,
+                    b64_data,
+                    mime_type,
+                    headers,
+                    api_key,
+                    min(14, max(6, int(rem_sec - 2.0))),
+                    "high",
+                    wall_deadline,
+                    api_keys,
+                    temperature=comp_temp,
+                )
+                if comp_p is not None:
+                    secondary_parsed = comp_p
+                    secondary_model_used = comp_model
+                    comp_done = True
+                elif comp_err:
+                    _record_err(comp_model, comp_err)
+                    fallback_reason = _summarize_ocr_error_tag(comp_err)
+            if not comp_done:
+                single_model_fallback = True
+                fallback_reason = fallback_reason or _summarize_ocr_error_tag(fail_err)
         else:
+            _record_err(m1, err1)
+            _record_err(m2, err2)
             if fatal1:
                 raise RuntimeError(err1)
             if fatal2:
                 raise RuntimeError(err2)
-            # 若两个模型均已触发 RPD 当日免费上限耗尽，立即返回清晰提示，避免做无效兜底重试
+            # 若两个模型均已触发 RPD 当日免费上限耗尽，先检查强视觉模型池是否还有健康 Key；全池耗尽则立即清晰报错
             both_rpd = ("今日额度(RPD)" in (err1 or "")) and ("今日额度(RPD)" in (err2 or ""))
+            saw_clean_empty = _is_clean_empty_table_err(err1) or _is_clean_empty_table_err(err2)
             rem_sec = wall_deadline - time.monotonic()
-            if not both_rpd and rem_sec >= 9.0:
-                m1_throttled = any(k in (err1 or "") for k in ("429", "503", "超时", "Timeout", "RPD"))
-                fallback_m = m2 if m1_throttled else m1
+
+            # 1) 破同参死循环重试：始终避开刚失败/限流的原参数组合，切换另一轻量模型 + high 分辨率 + temperature=0.1
+            if not both_rpd and rem_sec >= 8.0:
+                m1_hard = any(k in (err1 or "") for k in ("429", "503", "502", "504", "超时", "Timeout", "RPD", "不可用"))
+                m2_hard = any(k in (err2 or "") for k in ("429", "503", "502", "504", "超时", "Timeout", "RPD", "不可用"))
+                if m1_hard and not m2_hard:
+                    retry_lite_m = m2
+                elif m2_hard and not m1_hard:
+                    retry_lite_m = m1
+                else:
+                    # 两者均空表/解析异常时切去 m2（杜绝继续打回刚空表的 m1）
+                    retry_lite_m = m2
                 p3, err3, fatal3 = _call_single_gemini_model(
-                    fallback_m, instruction, b64_data, mime_type, headers, api_key, min(14, int(rem_sec)), target_resolution, wall_deadline, api_keys
+                    retry_lite_m,
+                    instruction,
+                    b64_data,
+                    mime_type,
+                    headers,
+                    api_key,
+                    min(14, max(5, int(rem_sec - 1.0))),
+                    "high",
+                    wall_deadline,
+                    api_keys,
+                    temperature=0.1,
                 )
                 if p3 is not None:
                     parsed = p3
-                    used_model = fallback_m
+                    used_model = retry_lite_m
+                    single_model_fallback = True
+                    fallback_reason = _summarize_ocr_error_tag(err1 or err2)
                 else:
-                    last_error = err3 or err1 or err2
+                    _record_err(retry_lite_m, err3)
+                    if _is_clean_empty_table_err(err3):
+                        saw_clean_empty = True
                     if fatal3:
-                        raise RuntimeError(last_error)
-            else:
-                last_error = err1 or err2
+                        raise RuntimeError(err3)
+                    last_error = err3 or err1 or err2
+
+            # 2) 轻量模型全线失守：自动阶梯升级强视觉模型保底（3.8-flash -> 2.5-flash -> 4-hydrogen）
+            if parsed is None and (wall_deadline - time.monotonic()) >= 6.5:
+                allow_empty_confirm = (slice_index > 0) and saw_clean_empty
+                s_parsed, s_model, s_confirmed_empty = _try_strong_rescue_chain(allow_confirm_empty=allow_empty_confirm)
+                if s_parsed is not None and not s_confirmed_empty:
+                    parsed = s_parsed
+                    used_model = s_model
+                    single_model_fallback = True
+                    fallback_reason = _summarize_ocr_error_tag(err1 or err2)
+                elif s_parsed is not None and s_confirmed_empty:
+                    empty_non_table_confirmed = True
+                    used_model = s_model
+                    empty_non_table_notes = str(s_parsed.get("document_notes") or "").strip()
+
+            if parsed is None and not empty_non_table_confirmed:
+                if both_rpd and not any(_has_healthy_key_for_model(api_keys, m) for m in STRONG_EXTRACTION_FALLBACK_MODELS):
+                    last_error = err1 or err2
+                else:
+                    summary_txt = " / ".join(attempt_errors[:4])
+                    last_error = f"多模型提取未完成（{summary_txt}），请稍后重试" if summary_txt else (last_error or err1 or err2)
     else:
-        single_budget = [18, 12, 8] if model_tier != "accurate" else [20, 12, 8]
-        for attempt_idx, candidate in enumerate(candidate_models):
+        single_budget = [18, 14] if model_tier != "accurate" else [20, 14]
+        saw_clean_empty = False
+        # 单模型保底模式：第 1 次原参 -> 第 2 次换模型 + high + temp=0.1 破死循环 -> 仍失败升级强视觉保底链
+        lite_attempts = candidate_models[:2]
+        for attempt_idx, candidate in enumerate(lite_attempts):
             rem_sec = wall_deadline - time.monotonic()
             if rem_sec < 5.0:
                 break
             if attempt_idx > 0:
-                time.sleep(min(0.6 * attempt_idx, max(0.0, rem_sec - 5.0)))
+                time.sleep(min(0.5, max(0.0, rem_sec - 5.0)))
             req_timeout = min(single_budget[min(attempt_idx, len(single_budget) - 1)], int(max(5.0, wall_deadline - time.monotonic())))
+            cand_res = target_resolution if attempt_idx == 0 else "high"
+            cand_temp = 0.0 if attempt_idx == 0 else 0.1
             cand_parsed, err_msg, is_fatal = _call_single_gemini_model(
-                candidate, instruction, b64_data, mime_type, headers, api_key, req_timeout, target_resolution, wall_deadline, api_keys
+                candidate,
+                instruction,
+                b64_data,
+                mime_type,
+                headers,
+                api_key,
+                req_timeout,
+                cand_res,
+                wall_deadline,
+                api_keys,
+                temperature=cand_temp,
             )
             if cand_parsed is not None:
                 parsed = cand_parsed
                 used_model = candidate
+                if attempt_idx > 0:
+                    single_model_fallback = True
+                    fallback_reason = _summarize_ocr_error_tag(last_error)
                 break
+            _record_err(candidate, err_msg)
+            if _is_clean_empty_table_err(err_msg):
+                saw_clean_empty = True
             last_error = err_msg
             if is_fatal:
                 raise RuntimeError(last_error)
+
+        if parsed is None and (wall_deadline - time.monotonic()) >= 6.5:
+            allow_empty_confirm = (slice_index > 0) and saw_clean_empty
+            s_parsed, s_model, s_confirmed_empty = _try_strong_rescue_chain(allow_confirm_empty=allow_empty_confirm)
+            if s_parsed is not None and not s_confirmed_empty:
+                parsed = s_parsed
+                used_model = s_model
+                single_model_fallback = True
+                fallback_reason = _summarize_ocr_error_tag(last_error)
+            elif s_parsed is not None and s_confirmed_empty:
+                empty_non_table_confirmed = True
+                used_model = s_model
+                empty_non_table_notes = str(s_parsed.get("document_notes") or "").strip()
+
+        if parsed is None and not empty_non_table_confirmed and attempt_errors:
+            last_error = f"多模型提取未完成（{' / '.join(attempt_errors[:4])}），请稍后重试"
+
+    if empty_non_table_confirmed:
+        stem = Path(filename or "extracted").stem
+        empty_sheet = {"name": stem[:28], "headers": [], "col_types": [], "rows": [], "warnings": []}
+        return {
+            "title": stem[:28],
+            "quote_title": stem[:28],
+            "document_notes": empty_non_table_notes,
+            "raw_sheets": [],
+            "merged_sheet": empty_sheet,
+            "sheets": [],
+            "plain_text": "",
+            "engine": used_model,
+            "is_demo": False,
+            "detected_doc_type": "general",
+            "suggest_split_sheets": False,
+            "hydrogen_fixed_count": 0,
+            "hydrogen_status": "",
+            "hydrogen_detail": "",
+            "dict_precheck_fixed_count": 0,
+            "single_model_fallback": False,
+            "empty_non_table_slice": True,
+            "slice_index": int(slice_index),
+            "fallback_reason": "",
+            "notice": f"第 {int(slice_index) + 1} 段经 {used_model} 强模型确认无表格数据行（已保留页脚备注并安全跳过）",
+        }
 
     if parsed is None:
         raise RuntimeError(last_error or "Gemini 视觉识别服务暂时繁忙，请稍后重试。")
@@ -4189,6 +4513,10 @@ def extract_tables_from_image(
     normalized["hydrogen_status"] = hydrogen_status
     normalized["hydrogen_detail"] = hydrogen_detail
     normalized["dict_precheck_fixed_count"] = dict_precheck_fixed
+    normalized["single_model_fallback"] = bool(single_model_fallback and not dual_verified)
+    normalized["empty_non_table_slice"] = False
+    normalized["slice_index"] = int(slice_index)
+    normalized["fallback_reason"] = fallback_reason if not dual_verified else ""
     mode_tag = "报价单模式" if any_quote else "通用表格模式"
     if dual_verified:
         rem_final_warns = len(merged_sheet.get("warnings") or [])
@@ -4209,6 +4537,9 @@ def extract_tables_from_image(
             suffix = f"：{err_hint}" if err_hint else ""
             notice_txt += f" · Hydrogen 旗舰通道暂忙{suffix}（残余分歧已标黄）"
         normalized["notice"] = notice_txt
+    elif dual_verify or single_model_fallback:
+        reason_seg = f"（{fallback_reason}）" if fallback_reason else ""
+        normalized["notice"] = f"⚠️ 轻量模型波动{reason_seg}，已由 {used_model} 单模型保底完成（{mode_tag} · 未双核验，建议抽查）"
     elif used_model != primary_model:
         normalized["notice"] = f"主模型高峰限流，已自动切换 {used_model} 完成识别（{mode_tag}）"
     else:
