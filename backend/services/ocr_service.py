@@ -772,12 +772,29 @@ def _extract_row_semantics(row: List[str], roles: Optional[Dict[str, Any]] = Non
     return m_norm, c_norm, tuple(prices)
 
 
+_COMPAT_MODEL_EXTRA_SUFFIX_RE = re.compile(
+    r"^(?:5g|4g|lte|wifi|国行|行货|全网通|[\u4e00-\u9fff+\-].*)$",
+    re.IGNORECASE,
+)
+
+
 def _models_compatible_norm(n1: str, n2: str) -> bool:
+    """
+    判断两个归一化机型名是否指向同一款机型（严格防误合并独立机型）：
+    - 完全相同或一方为空 -> True；
+    - 仅当较长名以较短名(长度>=2)为前缀，且多出部分仅为网络/渠道/中文颜色加减价注释（如 15promax白色+50 vs 15promax、mate60pro5g vs mate60pro）时 -> True；
+    - 严禁把不同独立型号互相吞并（如 X vs XS/XR、12 vs 12MINI、14 vs 14Plus、16 vs 16E、13 vs 13PRO）。
+    """
     if not n1 or not n2:
         return True
     if n1 == n2:
         return True
-    return n1.startswith(n2) or n2.startswith(n1) or (len(n1) >= 2 and n1 in n2) or (len(n2) >= 2 and n2 in n1)
+    shorter, longer = (n1, n2) if len(n1) < len(n2) else (n2, n1)
+    if len(shorter) >= 2 and longer.startswith(shorter):
+        extra = longer[len(shorter) :]
+        if extra and _COMPAT_MODEL_EXTRA_SUFFIX_RE.match(extra):
+            return True
+    return False
 
 
 def _map_subsheet_columns(
@@ -1495,8 +1512,15 @@ def _global_post_clean_and_audit(sheet: Dict[str, Any], doc_type: str = "auto") 
 
         if len(p_cur) >= 2:
             lookback_start = max(segment_start, len(new_rows) - 6)
+            seen_other_models: set = set()
             for prev_i in range(len(new_rows) - 1, lookback_start - 1, -1):
                 m_prev, c_prev, p_prev = new_sems[prev_i]
+                # 中间机型隔离栏：若当前行与候选前序行之间已经隔了完全不同的其他机型（如 XS -> XR -> X），严禁跨机型合并！
+                if any(
+                    not _models_compatible_norm(om, m_cur) and not _models_compatible_norm(om, m_prev)
+                    for om in seen_other_models
+                ):
+                    break
                 same_cap = (cap_col is None) or (bool(c_cur) and c_cur == c_prev)
                 if same_cap and p_prev == p_cur:
                     prev_code_norm = (
@@ -1507,6 +1531,8 @@ def _global_post_clean_and_audit(sheet: Dict[str, Any], doc_type: str = "auto") 
                     # 若两行均有非空且不同的网络型号编码（如 小米12S Pro 2206122SC vs 小米12S 2206123SC）
                     # 且当前行并非容量回跳幽灵行，则必为两款独立机型，严禁误合并！
                     if cur_code_norm and prev_code_norm and cur_code_norm != prev_code_norm and not has_later_smaller_cap[orig_i]:
+                        if m_prev and not _models_compatible_norm(m_prev, m_cur):
+                            seen_other_models.add(m_prev)
                         continue
                     same_exact_code_seam = (
                         bool(cur_code_norm)
@@ -1523,6 +1549,8 @@ def _global_post_clean_and_audit(sheet: Dict[str, Any], doc_type: str = "auto") 
                         if same_exact_code_seam and m_prev and m_cur and not _models_compatible_norm(m_prev, m_cur):
                             seamed_code_model[(cur_code_norm, m_cur)] = str(new_rows[prev_i][model_col]).strip()
                         break
+                if m_prev and not _models_compatible_norm(m_prev, m_cur):
+                    seen_other_models.add(m_prev)
 
         if matched_prev is not None:
             # 保留前序更完整机型（如 13 PRO + A2639），只补全空白的备注/非编码列，绝不用幽灵行的网络型号覆盖
@@ -2105,12 +2133,7 @@ def _clean_quotation_rows(
         return re.sub(r"[\s\-_/]+", "", str(m or "").strip()).lower()
 
     def _models_compatible(m1: str, m2: str) -> bool:
-        n1, n2 = _norm_model_name(m1), _norm_model_name(m2)
-        if not n1 or not n2:
-            return True
-        if n1 == n2:
-            return True
-        return n1.startswith(n2) or n2.startswith(n1) or (len(n1) >= 2 and n1 in n2) or (len(n2) >= 2 and n2 in n1)
+        return _models_compatible_norm(_norm_model_name(m1), _norm_model_name(m2))
 
     def _merge_dup_pair(row_a: List[str], row_b: List[str]) -> List[str]:
         """合并相邻重复行：优先保留更长更完整的机型名，并补全任一方缺失的备注/扣费项。"""
@@ -2310,6 +2333,26 @@ def _clean_quotation_rows(
                     continue
                 pr = cleaned_rows[prev_i]
                 m_prev = pr[model_col].strip() if model_col < len(pr) else ""
+                m_prev_n = _norm_model_name(m_prev)
+                m_cur_n = _norm_model_name(m_cur)
+                is_compat = _models_compatible(m_prev, m_cur)
+                # 仅在紧邻上一行(prev_i == len-1)为孤立 1 行短前缀截断（如切缝把 17pro 截断成 17 后紧跟完整 17pro，且 >=3 档价格全同）时允许合并；
+                # 绝不放行「长机型在先、独立短机型在后」的同价异款（如 XS->X、12MINI->12、14Plus->14、16E->16）！
+                is_adj_trunc_prefix = (
+                    not is_compat
+                    and prev_i == len(cleaned_rows) - 1
+                    and len(m_prev_n) >= 2
+                    and bool(m_cur_n)
+                    and m_cur_n.startswith(m_prev_n)
+                    and len(p_cur) >= 3
+                    and (
+                        prev_i == 0
+                        or _norm_model_name(cleaned_rows[prev_i - 1][model_col] if model_col < len(cleaned_rows[prev_i - 1]) else "") != m_prev_n
+                    )
+                )
+                # 中间机型隔离栏：一旦遇到不兼容的其他机型（如 XS -> XR -> X），立即停止继续向前回看合并
+                if m_prev and m_cur and not is_compat and not is_adj_trunc_prefix:
+                    break
                 c_prev = _norm_cap_str(pr[cap_col]) if cap_col is not None and cap_col < len(pr) else ""
                 code_prev = (
                     re.sub(r"\s+", "", str(pr[code_col] or "")).lower()
@@ -2320,7 +2363,7 @@ def _clean_quotation_rows(
                 same_cap = (cap_col is None) or (bool(c_cur) and c_cur == c_prev)
                 if code_cur and code_prev and code_cur != code_prev:
                     continue
-                if same_cap and p_prev == p_cur and _models_compatible(m_prev, m_cur):
+                if same_cap and p_prev == p_cur and (is_compat or is_adj_trunc_prefix):
                     cleaned_rows[prev_i] = _merge_dup_pair(pr, r)
                     merged_into = prev_i
                     break
