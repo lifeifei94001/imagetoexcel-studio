@@ -227,9 +227,29 @@ def normalize_mime_type(filename: str, content_type: Optional[str]) -> str:
     return ext_map.get(ext, "image/png")
 
 
+_PLACEHOLDER_SYMBOL_RE = re.compile(r"^[\-\—\–\－_/／\\~～·•]+$")
+_PLACEHOLDER_WORDS = {"n/a", "null", "none"}
+
+
+def _is_empty_or_placeholder(val: str) -> bool:
+    """
+    判断单元格是否为空或无意义纯符号占位符：
+    - 放行 `-`、`--`、`—`、`－`、`/`、`／`、`\\`、`~`、`·`、`_` 及重复/混合组合，以及 `N/A`、`null`、`none`；
+    - 严格保留「不收」「询价」「无」等中文业务词及带数字的扣费项（如 `-100`、`+50`），返回 False。
+    """
+    s = re.sub(r"\s+", "", str(val or ""))
+    if not s:
+        return True
+    if s.lower() in _PLACEHOLDER_WORDS:
+        return True
+    return bool(_PLACEHOLDER_SYMBOL_RE.match(s))
+
+
 def _looks_numeric(val: str) -> bool:
+    if _is_empty_or_placeholder(val):
+        return True
     cleaned = val.strip().replace(",", "").replace("¥", "").replace("$", "").replace("€", "").replace("%", "")
-    if not cleaned or cleaned in ("-", "—", "N/A"):
+    if not cleaned or _is_empty_or_placeholder(cleaned):
         return True
     try:
         float(cleaned)
@@ -368,7 +388,12 @@ def normalize_table_grid(payload: Dict[str, Any], fallback_name: str = "Sheet1")
                 orig_wr = int(w["row"])
                 wc = int(w["col"])
                 if orig_wr in row_remap and 0 <= wc < max_cols:
-                    warnings_map[(row_remap[orig_wr], wc)] = str(w.get("reason") or "模型提示需人工核对")
+                    mapped_r = row_remap[orig_wr]
+                    cell_val = str_rows[mapped_r][wc]
+                    # 原图明确为纯占位符号（如 '-'、'/'、'—'）时无业务矫正价值，免标黄免触发 Hydrogen
+                    if cell_val and _is_empty_or_placeholder(cell_val):
+                        continue
+                    warnings_map[(mapped_r, wc)] = str(w.get("reason") or "模型提示需人工核对")
             except Exception:
                 continue
 
@@ -2922,7 +2947,11 @@ def _norm_cap_compare(val: str) -> str:
 
 
 def _norm_price_token(val: str) -> str:
-    return re.sub(r"[¥￥$€£,\s]", "", str(val or "").strip())
+    raw = str(val or "").strip()
+    if _is_empty_or_placeholder(raw):
+        return ""
+    cleaned = re.sub(r"[¥￥$€£,\s]", "", raw)
+    return "" if _is_empty_or_placeholder(cleaned) else cleaned
 
 
 _API_REJECTS_GEN_CONFIG = False
@@ -3313,7 +3342,7 @@ def _norm_general_cell(val: str) -> Tuple[str, bool]:
     - 文本/日期/编号：统一全半角括号与常见标点、忽略多余空格与大小写、数字后「英寸」归一为「寸」。
     """
     raw = str(val or "").strip()
-    if not raw:
+    if _is_empty_or_placeholder(raw):
         return "", False
     # 数值/金额/百分比判定
     num_cand = re.sub(r"[¥￥$€£,\s]", "", raw)
@@ -3417,20 +3446,20 @@ def _cross_verify_general_sheets(
             best_si: Optional[int] = None
             best_score = -1.0
 
-            p_nonempty = [ci for ci in range(ncols) if ci < len(p_row) and str(p_row[ci] or "").strip()]
+            p_nonempty = [ci for ci in range(ncols) if ci < len(p_row) and not _is_empty_or_placeholder(str(p_row[ci] or ""))]
             denom = max(1, len(p_nonempty))
 
             for si in range(lo, hi):
                 if si in used_s_rows:
                     continue
                 s_row = s_rows[si]
-                s_nonempty = [ci for ci in range(ncols) if ci < len(s_row) and str(s_row[ci] or "").strip()]
+                s_nonempty = [ci for ci in range(ncols) if ci < len(s_row) and not _is_empty_or_placeholder(str(s_row[ci] or ""))]
                 row_denom = max(denom, len(s_nonempty), 1)
                 eq_cnt = 0
                 for ci in range(ncols):
                     pv = str(p_row[ci] if ci < len(p_row) else "").strip()
                     sv = str(s_row[ci] if ci < len(s_row) else "").strip()
-                    if not pv and not sv:
+                    if _is_empty_or_placeholder(pv) and _is_empty_or_placeholder(sv):
                         continue
                     if _general_cells_substantively_equal(pv, sv):
                         eq_cnt += 1
@@ -3451,7 +3480,10 @@ def _cross_verify_general_sheets(
             for ci in range(ncols):
                 pv = str(p_row[ci] if ci < len(p_row) else "").strip()
                 sv = str(s_row[ci] if ci < len(s_row) else "").strip()
-                if not pv and not sv:
+                if _is_empty_or_placeholder(pv) and _is_empty_or_placeholder(sv):
+                    # 双模型均为空或无意义占位符：免标黄免复核；一空一符号时直接留空 ''，双方均读出符号时忠实保留原样
+                    if (not pv or not sv) and ci < len(p_row):
+                        p_row[ci] = ""
                     continue
                 if not _general_cells_substantively_equal(pv, sv):
                     if ci < len(p_row):
@@ -3511,6 +3543,7 @@ def _cross_verify_dual_sheets(
                     "cap": str(s_row[s_cap_col]).strip() if (s_cap_col is not None and s_cap_col < len(s_row)) else "",
                     "prices": s_prices,
                     "price_list": [_norm_price_token(s_row[c]) if c < len(s_row) else "" for c in s_p_cols],
+                    "price_raw_list": [str(s_row[c]).strip() if c < len(s_row) else "" for c in s_p_cols],
                 }
             )
 
@@ -3615,7 +3648,10 @@ def _cross_verify_dual_sheets(
             # 1) 核验「型号」
             if p_m_col is not None and se["roles"].get("model_col") is not None:
                 s_m = se["model"]
-                if (p_m or s_m) and _norm_compare_token(p_m) != _norm_compare_token(s_m):
+                if _is_empty_or_placeholder(p_m) and _is_empty_or_placeholder(s_m):
+                    if (not p_m or not s_m) and p_m_col < len(p_row):
+                        p_row[p_m_col] = ""
+                elif (p_m or s_m) and _norm_compare_token(p_m) != _norm_compare_token(s_m):
                     p_is_ph = bool(p_m) and _is_series_or_header_model(p_m)
                     s_is_ph = bool(s_m) and _is_series_or_header_model(s_m)
                     if s_is_ph and p_m and not p_is_ph:
@@ -3632,7 +3668,10 @@ def _cross_verify_dual_sheets(
             # 2) 核验「网络型号 / 具体型号 / 小型号」
             if p_cd_col is not None and se["roles"].get("code_col") is not None:
                 s_cd = se["code"]
-                if (p_cd or s_cd) and _norm_compare_token(p_cd) != _norm_compare_token(s_cd):
+                if _is_empty_or_placeholder(p_cd) and _is_empty_or_placeholder(s_cd):
+                    if (not p_cd or not s_cd) and p_cd_col < len(p_row):
+                        p_row[p_cd_col] = ""
+                elif (p_cd or s_cd) and _norm_compare_token(p_cd) != _norm_compare_token(s_cd):
                     same_model_ok = (p_m_col is None) or (_norm_compare_token(p_m) == _norm_compare_token(se["model"]))
                     # 兼容一方把「型号 + 小型号」折叠成 9 列单格而另一方正常分成 10 列两格的情况（实质完全一致，不误判分歧）
                     p_norm_cd = _norm_compare_token(p_cd)
@@ -3666,7 +3705,10 @@ def _cross_verify_dual_sheets(
             # 3) 核验「容量」（严格捕获 16+1TB vs 16+512、8+128 vs 8+256；若一方误把两行容量粘连在一起，自动采信另一方干净单容量）
             if p_cap_col is not None and se["roles"].get("cap_col") is not None:
                 s_cap = se["cap"]
-                if (p_cap or s_cap) and _norm_cap_compare(p_cap) != _norm_cap_compare(s_cap):
+                if _is_empty_or_placeholder(p_cap) and _is_empty_or_placeholder(s_cap):
+                    if (not p_cap or not s_cap) and p_cap_col < len(p_row):
+                        p_row[p_cap_col] = ""
+                elif (p_cap or s_cap) and _norm_cap_compare(p_cap) != _norm_cap_compare(s_cap):
                     if _is_glued_multi_cap_vs_clean(s_cap, p_cap):
                         # 副模型把上下两行容量粘成一串（如 典藏版 12+512 素皮版 12+1TB），采信主模型干净单容量
                         pass
@@ -3679,11 +3721,17 @@ def _cross_verify_dual_sheets(
 
             # 4) 核验「价格列」（当列数一致且单格价格出现分歧）
             if len(p_p_cols) == len(se["price_list"]) and len(p_p_cols) >= 2:
-                for p_col_pos, s_val in zip(p_p_cols, se["price_list"]):
+                s_raw_prices = se.get("price_raw_list") or se["price_list"]
+                for p_col_pos, s_val, s_val_raw in zip(p_p_cols, se["price_list"], s_raw_prices):
                     p_val_raw = str(p_row[p_col_pos]).strip() if p_col_pos < len(p_row) else ""
+                    if _is_empty_or_placeholder(p_val_raw) and _is_empty_or_placeholder(s_val_raw):
+                        # 双方均为空或无意义占位符（如 '-' vs ''、'/' vs ''）：免标黄免复核；一空一符号时留空 ''，双符号保留原样
+                        if (not p_val_raw or not s_val_raw) and p_col_pos < len(p_row):
+                            p_row[p_col_pos] = ""
+                        continue
                     p_val_n = _norm_price_token(p_val_raw)
                     if (p_val_n or s_val) and p_val_n != s_val:
-                        _flag_conflict(p_col_pos, "价格", p_val_raw, s_val)
+                        _flag_conflict(p_col_pos, "价格", p_val_raw, s_val_raw or s_val)
 
     return conflict_count
 
