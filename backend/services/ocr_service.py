@@ -77,11 +77,11 @@ TABLE_EXTRACTION_SCHEMA: Dict[str, Any] = {
     "required": ["title", "sheets"],
 }
 
-# 旗舰第三裁决模型链：优先使用 gemini-4-hydrogen；遇 503 高峰拥堵先换 Key 退避重试，仍不可用/RPD 耗尽时自动无缝降级到独立第三免费视觉 Flash 模型（与 3.5/3.1 Flash Lite 独立）
+# 旗舰第三裁决模型链：优先使用 gemini-4-hydrogen；遇 503 高峰拥堵先换 Key 退避重试，仍不可用/RPD 耗尽时优先切换已验证稳定的 gemini-2.5-flash（易 404 的 3.8-flash 置末位）
 HYDROGEN_JUDGE_MODEL = "gemini-4-hydrogen"
-CONFLICT_JUDGE_FALLBACK_MODELS = ("gemini-3.8-flash", "gemini-2.5-flash")
+CONFLICT_JUDGE_FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-3.8-flash")
 # 主提取双轻量模型全败/破死循环仍失败时的强视觉保底阶梯链（平时正常双 Flash Lite 成功 0 额外消耗）
-STRONG_EXTRACTION_FALLBACK_MODELS = ("gemini-3.8-flash", "gemini-2.5-flash", "gemini-4-hydrogen")
+STRONG_EXTRACTION_FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-4-hydrogen", "gemini-3.8-flash")
 
 CONFLICT_JUDGE_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -229,15 +229,29 @@ def normalize_mime_type(filename: str, content_type: Optional[str]) -> str:
 
 _PLACEHOLDER_SYMBOL_RE = re.compile(r"^[\-\—\–\－_/／\\~～·•]+$")
 _PLACEHOLDER_WORDS = {"n/a", "null", "none"}
+_QUOTE_WRAP_PAIRS = (('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’"))
+
+
+def _strip_placeholder_quotes(val: str) -> str:
+    """若单元格被模型误包外层引号且内部是纯占位符（如 '\"/\"'、'\"-\"'），剥离多余外引号还原干净符号。"""
+    raw = str(val or "").strip()
+    if len(raw) >= 3:
+        for lq, rq in _QUOTE_WRAP_PAIRS:
+            if raw.startswith(lq) and raw.endswith(rq):
+                inner = raw[len(lq) : -len(rq)].strip()
+                compact = re.sub(r"\s+", "", inner)
+                if not compact or compact.lower() in _PLACEHOLDER_WORDS or _PLACEHOLDER_SYMBOL_RE.match(compact):
+                    return inner
+    return raw
 
 
 def _is_empty_or_placeholder(val: str) -> bool:
     """
     判断单元格是否为空或无意义纯符号占位符：
-    - 放行 `-`、`--`、`—`、`－`、`/`、`／`、`\\`、`~`、`·`、`_` 及重复/混合组合，以及 `N/A`、`null`、`none`；
+    - 放行 `-`、`--`、`—`、`－`、`/`、`／`、`\\`、`~`、`·`、`_` 及重复/混合组合（含偶发被外层引号包裹的 `\"/\"`），以及 `N/A`、`null`、`none`；
     - 严格保留「不收」「询价」「无」等中文业务词及带数字的扣费项（如 `-100`、`+50`），返回 False。
     """
-    s = re.sub(r"\s+", "", str(val or ""))
+    s = re.sub(r"\s+", "", _strip_placeholder_quotes(str(val or "")))
     if not s:
         return True
     if s.lower() in _PLACEHOLDER_WORDS:
@@ -602,6 +616,8 @@ def _sanitize_cell_text(
     if is_header:
         return s
 
+    s = _strip_placeholder_quotes(s)
+
     if is_model:
         for pat, repl in _MODEL_BRAND_FIXES:
             s = pat.sub(repl, s)
@@ -619,7 +635,27 @@ def _sanitize_cell_text(
 
 def _is_note_header(h: str) -> bool:
     hn = _norm_header(h)
-    return any(k in hn for k in ("备注", "蓝光", "彩点", "面容", "拆修", "扣费", "说明", "规则", "note", "remark"))
+    return any(
+        k in hn
+        for k in (
+            "备注",
+            "蓝光",
+            "彩点",
+            "面容",
+            "拆修",
+            "扣费",
+            "扣钱",
+            "扣款",
+            "弹窗",
+            "说明",
+            "规则",
+            "注意",
+            "详细",
+            "奖惩",
+            "note",
+            "remark",
+        )
+    )
 
 
 def _detect_column_roles(headers: List[str]) -> Dict[str, Any]:
@@ -2010,7 +2046,11 @@ def _global_post_clean_and_audit(sheet: Dict[str, Any], doc_type: str = "auto") 
                         f"自检提示：容量列数值「{raw_cap}」疑似价格左移错位，请对照原图核对",
                     )
 
-            if seg_has_prices and m_norm and (cap_col is None or c_norm) and not nums and price_cols:
+            has_printed_price_placeholder = any(
+                pc < len(new_rows[r_idx]) and str(new_rows[r_idx][pc] or "").strip() != ""
+                for pc in price_cols
+            )
+            if seg_has_prices and m_norm and (cap_col is None or c_norm) and not nums and price_cols and not has_printed_price_placeholder:
                 _add_warn(r_idx, price_cols[0], "自检提示：该行未识别到价格数值，请对照原图补录")
 
             if is_descending_section and len(nums) >= 2:
@@ -2836,6 +2876,9 @@ def merge_quotation_slices(
     if skipped_empty_slices:
         skip_str = "、".join(f"第{idx}段" for idx in skipped_empty_slices)
         notice_str += f" · 已自动跳过{skip_str}纯非表格页脚"
+    header_diff_notes = list(dict.fromkeys(str(sr.get("header_diff_notice") or "").strip() for sr in data_slices if sr.get("header_diff_notice")))
+    if header_diff_notes:
+        notice_str += f" · {header_diff_notes[0]}"
 
     if dual_engines and single_fallback_slices:
         merged_engine = f"{dual_engines[0]} (+单核保底)"
@@ -2859,6 +2902,7 @@ def merge_quotation_slices(
         "hydrogen_fixed_count": total_hydrogen_fixed,
         "dict_precheck_fixed_count": total_dict_precheck,
         "single_model_fallback": bool(single_fallback_slices),
+        "header_diff_notice": header_diff_notes[0] if header_diff_notes else "",
         "notice": notice_str,
     }
 
@@ -2972,10 +3016,11 @@ def _is_model_unavailable_err(err: str) -> bool:
 
 
 def _norm_compare_token(val: str) -> str:
-    """宽松比对键：忽略空格、大小写、全半角括号与连接符/斜杠，并将数字后的中文单位「英寸」归一为「寸」（如 12.1英寸 <-> 12.1寸）。"""
+    """宽松比对键：忽略空格、大小写、全半角括号与连接符/斜杠，并将数字后的中文单位「英寸」归一为「寸」、年份「年」归一为「款」（如 12.1英寸 <-> 12.1寸、2026年 <-> 2026款）。"""
     s = str(val or "").strip().lower()
     s = s.replace("（", "(").replace("）", ")").replace("＋", "+").replace("／", "/")
     s = re.sub(r"(\d(?:\.\d+)?)\s*英寸", r"\1寸", s)
+    s = re.sub(r"(?<!\d)((?:20)?\d{2})\s*年", r"\1款", s)
     return re.sub(r"[\s\-_/·]+", "", s)
 
 
@@ -3779,6 +3824,73 @@ def _cross_verify_dual_sheets(
     return conflict_count
 
 
+def _has_duplicate_meaningful_headers(headers: List[str]) -> bool:
+    """判断表头中是否存在重复的非占位列名（如主模型误把「靓机 / 小花」两列都读成「小花」）。"""
+    seen: set = set()
+    for h in (headers or []):
+        raw = str(h or "").strip()
+        if not raw or _is_empty_or_placeholder(raw):
+            continue
+        norm = _norm_compare_token(raw)
+        if not norm:
+            continue
+        if norm in seen:
+            return True
+        seen.add(norm)
+    return False
+
+
+def _reconcile_dual_headers(
+    primary_sheets: List[Dict[str, Any]],
+    secondary_sheets: List[Dict[str, Any]],
+) -> str:
+    """
+    双模型表头纠偏与分歧核验：
+    1. 当主表出现重复非占位列头（如两列均被误读为「小花」）而副表同列数且无重名列头时，自动采纳副表干净列头；
+    2. 对同列数主副表间仍存在实质差异的关键列头，返回简短可读提醒（不误清空数据行）。
+    """
+    if not primary_sheets or not secondary_sheets:
+        return ""
+    header_diffs: List[str] = []
+    for idx, psh in enumerate(primary_sheets):
+        if idx >= len(secondary_sheets):
+            break
+        ssh = secondary_sheets[idx]
+        p_hdrs = list(psh.get("headers") or [])
+        s_hdrs = list(ssh.get("headers") or [])
+        if not p_hdrs or len(p_hdrs) != len(s_hdrs):
+            continue
+        p_dup = _has_duplicate_meaningful_headers(p_hdrs)
+        s_dup = _has_duplicate_meaningful_headers(s_hdrs)
+        if p_dup and not s_dup:
+            psh["headers"] = s_hdrs
+            p_hdrs = s_hdrs
+            continue
+        for ci, (ph, sh) in enumerate(zip(p_hdrs, s_hdrs)):
+            p_clean = str(ph or "").strip()
+            s_clean = str(sh or "").strip()
+            if _is_empty_or_placeholder(p_clean) and _is_empty_or_placeholder(s_clean):
+                continue
+            if _norm_compare_token(p_clean) == _norm_compare_token(s_clean):
+                continue
+            # 忽略纯首列「xx系列」与「型号」、以及同义描述词（内存/容量、小型号/网络型号）
+            p_low, s_low = _norm_header(p_clean), _norm_header(s_clean)
+            if ci == 0 and (p_low.endswith("系列") or s_low.endswith("系列") or {p_low, s_low} <= {"型号", "机型", "model"}):
+                continue
+            if {p_low, s_low} <= {"容量", "内存"} or {p_low, s_low} <= {"小型号", "网络型号"} or {p_low, s_low} <= {"版本", "网络制式"}:
+                continue
+            diff_item = f"列{ci + 1}({p_clean[:10]} vs {s_clean[:10]})"
+            if diff_item not in header_diffs:
+                header_diffs.append(diff_item)
+            if len(header_diffs) >= 3:
+                break
+        if len(header_diffs) >= 3:
+            break
+    if not header_diffs:
+        return ""
+    return f"表头存在双模型差异（{'、'.join(header_diffs)}），建议核对列标题"
+
+
 def _run_hydrogen_conflict_judge(
     raw_sheets: List[Dict[str, Any]],
     b64_data: str,
@@ -3793,8 +3905,8 @@ def _run_hydrogen_conflict_judge(
     """
     旗舰第三裁决法官（gemini-4-hydrogen）：
     仅在双 Flash Lite 交叉核验 + 云端字典预查后仍有未解决标黄格（如机型+入网号双空、内存/容量分歧、价格分歧）时触发 1 次复核。
-    - 默认采用 `high` 清晰度（比 ultra_high 快约 2 倍且清晰可读）与充足超时预算，避免深度思考模型在 16s 被腰斩；
-    - 使用独立的 (api_key, gemini-4-hydrogen) 冷却池，免费额度耗尽或限流时自动优雅跳过并返回明确状态；
+    - 仅对左侧合并列（型号/网码/属性）的连续相同冲突折叠为 1 组请求并同步回填（价格列与容量列仍严格逐行独立核验），大幅压缩 Prompt 与超时率；
+    - 独立裁决预算充裕时单次上限放宽至 34s；禁止备选模型 404 覆盖主模型真实的 503/超时错误；
     返回 (fixed_count, status, detail_msg)。
     """
     if not raw_sheets:
@@ -3806,9 +3918,11 @@ def _run_hydrogen_conflict_judge(
     if rem_sec < 8.0:
         return 0, "timeout", f"剩余预算不足({rem_sec:.1f}s)"
 
-    unresolved_pos: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
-    grouped_rows: Dict[Tuple[int, int], List[Dict[str, Any]]] = {}
     sheet_roles: Dict[int, Dict[str, Any]] = {}
+    # rep_to_targets[(s_idx, rep_row, c_i)] -> [(target_row, c_i), ...]
+    rep_to_targets: Dict[Tuple[int, int, int], List[Tuple[int, int]]] = {}
+    # grouped_rep_warns[(s_idx, rep_row)] -> List[(c_i, reason, row_span_rows)]
+    grouped_rep_warns: Dict[Tuple[int, int], List[Tuple[int, str, List[int]]]] = {}
 
     for s_idx, sh in enumerate(raw_sheets):
         sh_hdrs = sh.get("headers") or []
@@ -3816,34 +3930,87 @@ def _run_hydrogen_conflict_judge(
         sh_warns = sh.get("warnings") or []
         if not sh_hdrs or not sh_rows or not sh_warns:
             continue
-        sheet_roles[s_idx] = _detect_column_roles(sh_hdrs)
+        roles = _detect_column_roles(sh_hdrs)
+        sheet_roles[s_idx] = roles
+        mergeable_cols = {c for c in (roles.get("model_col"), roles.get("code_col")) if c is not None} | set(
+            roles.get("meta_cols") or []
+        )
+        code_col = roles.get("code_col")
+
+        # 先按 (col, row) 排序，便于对左侧合并列的连续相同冲突做安全折叠
+        valid_warns: List[Tuple[int, int, str]] = []
+        seen_wc: set = set()
         for w in sh_warns:
             try:
                 r_i = int(w.get("row", -1))
                 c_i = int(w.get("col", -1))
             except Exception:
                 continue
-            if 0 <= r_i < len(sh_rows) and 0 <= c_i < len(sh_hdrs):
-                unresolved_pos[(s_idx, r_i, c_i)] = w
-                grouped_rows.setdefault((s_idx, r_i), []).append(w)
+            if 0 <= r_i < len(sh_rows) and 0 <= c_i < len(sh_hdrs) and (r_i, c_i) not in seen_wc:
+                seen_wc.add((r_i, c_i))
+                valid_warns.append((r_i, c_i, str(w.get("reason") or "")))
 
-    if not grouped_rows:
+        by_col: Dict[int, List[Tuple[int, str]]] = {}
+        for r_i, c_i, reason in sorted(valid_warns, key=lambda x: (x[1], x[0])):
+            by_col.setdefault(c_i, []).append((r_i, reason))
+
+        for c_i, items in by_col.items():
+            if c_i in mergeable_cols:
+                # 仅合并连续行 + 完全相同 reason（且当 code_col 存在且当前非 code_col 冲突时要求网码一致）
+                cur_group_rows: List[int] = []
+                cur_reason = ""
+                cur_code = ""
+                def _flush_merge_group() -> None:
+                    if not cur_group_rows:
+                        return
+                    rep_r = cur_group_rows[0]
+                    rep_to_targets[(s_idx, rep_r, c_i)] = [(rr, c_i) for rr in cur_group_rows]
+                    grouped_rep_warns.setdefault((s_idx, rep_r), []).append((c_i, cur_reason, list(cur_group_rows)))
+
+                for r_i, reason in items:
+                    row_code = (
+                        _norm_compare_token(sh_rows[r_i][code_col])
+                        if (code_col is not None and c_i != code_col and code_col < len(sh_rows[r_i]))
+                        else ""
+                    )
+                    if (
+                        cur_group_rows
+                        and r_i == cur_group_rows[-1] + 1
+                        and reason == cur_reason
+                        and row_code == cur_code
+                    ):
+                        cur_group_rows.append(r_i)
+                    else:
+                        _flush_merge_group()
+                        cur_group_rows = [r_i]
+                        cur_reason = reason
+                        cur_code = row_code
+                _flush_merge_group()
+            else:
+                # 价格列 / 容量列 / 通用数据列绝不折叠，逐行独立看图裁决
+                for r_i, reason in items:
+                    rep_to_targets[(s_idx, r_i, c_i)] = [(r_i, c_i)]
+                    grouped_rep_warns.setdefault((s_idx, r_i), []).append((c_i, reason, [r_i]))
+
+    if not grouped_rep_warns:
         return 0, "no_conflicts", ""
 
-    # 每段切片最多集中复核前 18 行冲突，保证提示词紧凑、响应快
-    selected_row_keys = list(grouped_rows.keys())[:18]
-    selected_pos = {
-        (s_i, r_i, int(w["col"]))
+    # 每段切片最多集中复核前 18 个代表行/合并组（可覆盖 50+ 行冲突且提示词极紧凑）
+    selected_row_keys = sorted(grouped_rep_warns.keys())[:18]
+    selected_rep_pos = {
+        (s_i, r_i, c_i)
         for s_i, r_i in selected_row_keys
-        for w in grouped_rows[(s_i, r_i)]
+        for c_i, _, _ in grouped_rep_warns[(s_i, r_i)]
     }
+    total_target_cells = sum(len(rep_to_targets[pos]) for pos in selected_rep_pos)
 
     prompt_blocks: List[str] = []
     for s_idx, r_idx in selected_row_keys:
         sh = raw_sheets[s_idx]
         sh_hdrs = sh.get("headers") or []
         sh_rows = sh.get("rows") or []
-        w_cols = {int(w["col"]): str(w.get("reason") or "") for w in grouped_rows[(s_idx, r_idx)]}
+        w_entries = grouped_rep_warns[(s_idx, r_idx)]
+        w_cols = {c_i: (reason, span_rows) for c_i, reason, span_rows in w_entries}
 
         def _fmt_row(ri: int, mask_conflicts: bool = False) -> str:
             r = sh_rows[ri]
@@ -3862,9 +4029,14 @@ def _run_hydrogen_conflict_judge(
         lines.append(f"  Target : {_fmt_row(r_idx, mask_conflicts=True)}")
         if r_idx + 1 < len(sh_rows):
             lines.append(f"  NextRow: {_fmt_row(r_idx + 1)}")
-        for ci, reason in sorted(w_cols.items()):
+        for ci, (reason, span_rows) in sorted(w_cols.items()):
             col_name = sh_hdrs[ci] if ci < len(sh_hdrs) else f"col_{ci}"
-            lines.append(f"  NeedFix col={ci} ({col_name}): {reason}")
+            span_note = (
+                f" [merged cell spanning rows {span_rows[0]}..{span_rows[-1]}; return single fix for row={r_idx}]"
+                if len(span_rows) > 1
+                else ""
+            )
+            lines.append(f"  NeedFix col={ci} ({col_name}){span_note}: {reason}")
         prompt_blocks.append("\n".join(lines))
 
     judge_instruction = (
@@ -3880,6 +4052,8 @@ def _run_hydrogen_conflict_judge(
 
     t0 = time.monotonic()
     err_msg = ""
+    primary_judge_err = ""
+    last_non_404_err = ""
     judged: Optional[Dict[str, Any]] = None
     judge_model_used = HYDROGEN_JUDGE_MODEL
     tried_log: List[str] = []
@@ -3893,9 +4067,13 @@ def _run_hydrogen_conflict_judge(
         for attempt_i in range(max_attempts):
             rem_now = deadline - time.monotonic()
             if rem_now < 5.0:
-                err_msg = err_msg or f"剩余预算不足({rem_now:.1f}s)"
+                budget_err = f"剩余预算不足({rem_now:.1f}s)"
+                if not primary_judge_err and cand_model == HYDROGEN_JUDGE_MODEL:
+                    primary_judge_err = budget_err
+                last_non_404_err = last_non_404_err or budget_err
+                err_msg = err_msg or budget_err
                 break
-            per_req_cap = 26 if cand_model == HYDROGEN_JUDGE_MODEL else 20
+            per_req_cap = (34 if rem_now >= 36.0 else 26) if cand_model == HYDROGEN_JUDGE_MODEL else 20
             req_timeout = min(per_req_cap, max(6, int(rem_now - 1.0)))
             try:
                 cand_judged, cand_err, _ = _call_single_gemini_model(
@@ -3921,8 +4099,13 @@ def _run_hydrogen_conflict_judge(
 
             if isinstance(cand_judged, dict) and "fixes" not in cand_judged:
                 cand_err = f"{cand_model} 返回缺少 fixes 字段"
-            err_msg = cand_err or err_msg
             low_cand = (cand_err or "").lower()
+            is_404_unavail = _is_model_unavailable_err(cand_err or "")
+            if cand_model == HYDROGEN_JUDGE_MODEL and cand_err:
+                primary_judge_err = cand_err
+            if cand_err and not is_404_unavail:
+                last_non_404_err = cand_err
+            err_msg = cand_err or err_msg
             tried_log.append(f"{cand_model}#{attempt_i + 1}:{(cand_err or 'empty')[:70]}")
 
             if "rpd" in low_cand or "今日额度" in (cand_err or ""):
@@ -3930,12 +4113,7 @@ def _run_hydrogen_conflict_judge(
                 break
             saw_non_rpd_err = True
             # 若备选模型明确返回 404 / not found / not supported，立即进入长冷却避免后续切片重复空跑
-            if cand_model != HYDROGEN_JUDGE_MODEL and (
-                "http 404" in low_cand
-                or "not found" in low_cand
-                or "not supported" in low_cand
-                or "unknown model" in low_cand
-            ):
+            if cand_model != HYDROGEN_JUDGE_MODEL and is_404_unavail:
                 for k_item in api_keys:
                     _mark_key_cooldown(k_item, cand_model, 3600.0)
                 break
@@ -3952,10 +4130,12 @@ def _run_hydrogen_conflict_judge(
     elapsed = time.monotonic() - t0
 
     if not isinstance(judged, dict):
-        low_err = (err_msg or "").lower()
-        if (saw_rpd and not saw_non_rpd_err) or ("rpd" in low_err or "今日额度" in err_msg):
+        # 优先汇报 Hydrogen 主模型或最后一个非 404 的真实错误，杜绝备选模型 404 覆盖真实超时/503 原因
+        effective_err = primary_judge_err or last_non_404_err or err_msg
+        low_err = (effective_err or "").lower()
+        if (saw_rpd and not saw_non_rpd_err) or ("rpd" in low_err or "今日额度" in effective_err):
             status = "rpd_exhausted"
-        elif "超时" in err_msg or "timeout" in low_err or "安全耗时上限" in err_msg or "剩余预算不足" in err_msg:
+        elif "超时" in effective_err or "timeout" in low_err or "安全耗时上限" in effective_err or "剩余预算不足" in effective_err:
             status = "timeout"
         else:
             status = "error"
@@ -3963,7 +4143,7 @@ def _run_hydrogen_conflict_judge(
             f"[hydrogen-judge] {filename}: status={status} elapsed={elapsed:.1f}s tried={' ; '.join(tried_log)[:240]}",
             flush=True,
         )
-        return 0, status, err_msg
+        return 0, status, effective_err
 
     fixes = judged.get("fixes")
     if not isinstance(fixes, list):
@@ -3982,9 +4162,9 @@ def _run_hydrogen_conflict_judge(
             c_i = int(fx.get("col", -1))
         except Exception:
             continue
-        if (s_i, r_i, c_i) not in selected_pos:
+        if (s_i, r_i, c_i) not in selected_rep_pos:
             continue
-        val = re.sub(r"\s+", " ", str(fx.get("value") or "")).strip()
+        val = _strip_placeholder_quotes(re.sub(r"\s+", " ", str(fx.get("value") or "")).strip())
         if not val or val.lower() in invalid_vals:
             continue
         roles = sheet_roles.get(s_i) or {}
@@ -3994,10 +4174,11 @@ def _run_hydrogen_conflict_judge(
             continue
         sh = raw_sheets[s_i]
         rows = sh.get("rows") or []
-        if 0 <= r_i < len(rows) and 0 <= c_i < len(rows[r_i]):
-            rows[r_i][c_i] = val
-            fixed_positions.setdefault(s_i, set()).add((r_i, c_i))
-            fixed_count += 1
+        for target_r, target_c in rep_to_targets.get((s_i, r_i, c_i), [(r_i, c_i)]):
+            if 0 <= target_r < len(rows) and 0 <= target_c < len(rows[target_r]):
+                rows[target_r][target_c] = val
+                fixed_positions.setdefault(s_i, set()).add((target_r, target_c))
+                fixed_count += 1
 
     for s_i, pos_set in fixed_positions.items():
         sh = raw_sheets[s_i]
@@ -4009,7 +4190,7 @@ def _run_hydrogen_conflict_judge(
 
     status = "fixed" if fixed_count > 0 else "no_change"
     print(
-        f"[hydrogen-judge] {filename}: model={judge_model_used} status={status} fixed={fixed_count}/{len(selected_pos)} elapsed={elapsed:.1f}s",
+        f"[hydrogen-judge] {filename}: model={judge_model_used} status={status} fixed={fixed_count}/{total_target_cells} groups={len(selected_rep_pos)} elapsed={elapsed:.1f}s",
         flush=True,
     )
     return fixed_count, status, f"model={judge_model_used}"
@@ -4256,7 +4437,7 @@ def extract_tables_from_image(
                 fail_hard = any(k in (fail_err or "") for k in ("今日额度(RPD)", "503", "502", "504", "不可用", "404"))
                 if fail_hard:
                     comp_model = next(
-                        (cm for cm in ("gemini-3.8-flash", "gemini-2.5-flash") if cm != ok_model and _has_healthy_key_for_model(api_keys, cm)),
+                        (cm for cm in ("gemini-2.5-flash", "gemini-3.8-flash") if cm != ok_model and _has_healthy_key_for_model(api_keys, cm)),
                         fail_model,
                     )
                     comp_temp = 0.0 if comp_model != fail_model else 0.1
@@ -4490,6 +4671,7 @@ def extract_tables_from_image(
     hydrogen_fixed = 0
     hydrogen_status = ""
     hydrogen_detail = ""
+    header_diff_notice = ""
     if secondary_parsed is not None:
         sec_norm = normalize_table_grid(secondary_parsed, fallback_name=stem)
         sec_raw = (
@@ -4556,6 +4738,9 @@ def extract_tables_from_image(
                 raw_sheets, sec_raw = sec_raw, raw_sheets
                 verify_pri_model, verify_sec_model = secondary_model_used, used_model
 
+        # 双模型表头纠偏：主表存在重复非占位列头而副表无重名时自动替换，并记录剩余关键表头分歧提醒
+        header_diff_notice = _reconcile_dual_headers(raw_sheets, sec_raw)
+
         dual_conflicts = _cross_verify_dual_sheets(
             raw_sheets, sec_raw, verify_pri_model, verify_sec_model, is_quotation=any_quote
         )
@@ -4608,6 +4793,7 @@ def extract_tables_from_image(
     normalized["empty_non_table_slice"] = False
     normalized["slice_index"] = int(slice_index)
     normalized["fallback_reason"] = fallback_reason if not dual_verified else ""
+    normalized["header_diff_notice"] = header_diff_notice
     mode_tag = "报价单模式" if any_quote else "通用表格模式"
     if dual_verified:
         rem_final_warns = len(merged_sheet.get("warnings") or [])
@@ -4627,6 +4813,8 @@ def extract_tables_from_image(
             err_hint = _summarize_judge_error(hydrogen_detail)
             suffix = f"：{err_hint}" if err_hint else ""
             notice_txt += f" · Hydrogen 旗舰通道暂忙{suffix}（残余分歧已标黄）"
+        if header_diff_notice:
+            notice_txt += f" · {header_diff_notice}"
         normalized["notice"] = notice_txt
     elif dual_verify or single_model_fallback:
         reason_seg = f"（{fallback_reason}）" if fallback_reason else ""

@@ -2043,9 +2043,23 @@ async function runBatchIndices(
             const rawList = (firstRes.raw_sheets as Array<{ headers?: string[] }> | undefined) || [];
             const firstHeaders = rawList[0]?.headers;
             if (firstHeaders?.length) {
-              const headerStr = firstHeaders.join(" | ");
+              // 检测第 1 段列头是否存在重名非占位列（如主模型把「靓机 / 小花」两列误读成同一名称），防止错表头传染给第 2..N 段切片
+              const seenHdr = new Set<string>();
+              let hasDupHeader = false;
+              for (const rawH of firstHeaders) {
+                const hNorm = String(rawH || "").replace(/[\s\-—–－_/／\\~·•]+/g, "").toLowerCase();
+                if (!hNorm || hNorm === "n/a" || hNorm === "null" || hNorm === "none") continue;
+                if (seenHdr.has(hNorm)) {
+                  hasDupHeader = true;
+                  break;
+                }
+                seenHdr.add(hNorm);
+              }
+              const colSpecNote = hasDupHeader
+                ? `This slice continues the same table with EXACTLY ${firstHeaders.length} columns. Read every column header directly from the visual header strip rather than assuming repeated names. `
+                : `This slice continues the same table. Keep the EXACT ${firstHeaders.length} columns in order: [${firstHeaders.join(" | ")}]. `;
               const contNote =
-                `This slice continues the same table. Keep the EXACT ${firstHeaders.length} columns in order: [${headerStr}]. ` +
+                colSpecNote +
                 (slicePlan.hasHeaderAnchor
                   ? "The top strip above the red horizontal bar is ONLY a visual header reference—extract ONLY data rows below the red bar. "
                   : "") +
