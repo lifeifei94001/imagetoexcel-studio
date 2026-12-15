@@ -46,18 +46,46 @@ def _display_width(text: str) -> int:
 
 
 _PURE_SHORT_NUMBER_RE = re.compile(r"^-?(?:0|[1-9]\d{0,10})(?:\.\d+)?$")
+_EXPORT_CURRENCY_RE = re.compile(
+    r"^(US\$|HK\$|NT\$|AU\$|CA\$|S\$|RMB|CNY|USD|EUR|GBP|JPY|HKD|[¥￥$€£])\s*",
+    re.IGNORECASE,
+)
 
 
-def _parse_typed_cell(raw_val: str, col_type: str) -> Tuple[Any, str]:
+def _format_excel_currency_prefix(raw_sym: str) -> str:
+    if not raw_sym:
+        return ""
+    if raw_sym in ("¥", "￥"):
+        return "¥"
+    if raw_sym in ("$", "€", "£"):
+        return raw_sym
+    up = raw_sym.upper()
+    if up in ("RMB", "CNY"):
+        return "¥"
+    return f'"{up}"'
+
+
+def _parse_typed_cell(
+    raw_val: str,
+    col_type: str,
+    *,
+    style_preset: str = "quotation",
+    is_id_or_text_col: bool = False,
+) -> Tuple[Any, str]:
     """
-    R2 数值与货币保真（全表智能数值化，彻底消除 Excel/WPS「数字为文本类型」绿三角，方便 XLOOKUP/VLOOKUP 匹配）：
-    - 所有不含前导零且 <=11 位的纯数字（包含容量列 64/128/256/512、苹果型号列 13/14/15/16/17、价格列）一律存为真正的 Excel 数值；
-    - 保留原始货币符号（¥ / $ / € / £）与千分位格式（如 ¥#,##0.00），不把财务金额退化成裸整数；
-    - 含前导零编码（001042）、12 位以上长单号/税号、+50、3200-3300、1T、12+256 等保持文本原样。
+    R2 商用级数值与财务货币保真：
+    - 报价单模式（quotation）：所有不含前导零且 <=11 位的纯数字（包含容量列 64/128/256、苹果数字型号 13/14/15、价格列）转真 Excel 数值，消除绿三角方便 XLOOKUP；
+    - 通用财务模式（general）：
+      1) `text`/`date` 列与号/码/手机/日期/账号/邮编列严格保持文本 `@`，严防 11 位手机号、8 位日期串、工号被强转数字；
+      2) 原生支持会计负数括号 `(1,234.56)` / `（500.00）` / `¥(120.50)` 转真负数方便 SUM() 求和；
+      3) 支持多币种（¥ / $ / € / £ / US$ / HK$ / RMB / USD / EUR）与金额 2 位小数保真（不再丢失 `12.50` 末尾 0）。
     """
     text = (raw_val or "").strip()
     if not text:
         return "", "@"
+
+    if style_preset == "general" and (col_type in ("text", "date") or is_id_or_text_col):
+        return text, "@"
 
     if col_type == "text":
         if _PURE_SHORT_NUMBER_RE.match(text):
@@ -80,31 +108,56 @@ def _parse_typed_cell(raw_val: str, col_type: str) -> Tuple[Any, str]:
     if col_type in ("currency", "number"):
         if text.startswith("+"):
             return text, "@"
-        sym_match = re.match(r"^([¥￥$€£])", text)
-        cur_sym = "¥" if (sym_match and sym_match.group(1) in ("¥", "￥")) else (sym_match.group(1) if sym_match else "")
-        has_comma = "," in text
-        has_decimal = "." in text
-        cleaned = re.sub(r"[¥￥$€£,\s]", "", text)
+        neg_paren = False
+        work = text
+        cur_sym = ""
+        m_cur_outer = _EXPORT_CURRENCY_RE.match(work)
+        if m_cur_outer:
+            cur_sym = _format_excel_currency_prefix(m_cur_outer.group(1))
+            work = work[m_cur_outer.end() :].strip()
+        if (work.startswith("(") and work.endswith(")")) or (work.startswith("（") and work.endswith("）")):
+            neg_paren = True
+            work = work[1:-1].strip()
+        if not cur_sym:
+            m_cur_inner = _EXPORT_CURRENCY_RE.match(work)
+            if m_cur_inner:
+                cur_sym = _format_excel_currency_prefix(m_cur_inner.group(1))
+                work = work[m_cur_inner.end() :].strip()
+
+        has_comma = "," in work
+        has_decimal = "." in work
+        cleaned = re.sub(r"[,\s]", "", work)
         digits_only = cleaned.lstrip("-")
         if re.match(r"^0\d+$", digits_only):
             return text, "@"
-        if not cur_sym and not has_comma and digits_only.isdigit() and len(digits_only) >= 12:
+        if not cur_sym and not has_comma and not neg_paren and digits_only.isdigit() and len(digits_only) >= 12:
             return text, "@"
         try:
             num = float(cleaned)
+            if neg_paren:
+                num = -abs(num)
+            keep_two_dec = (col_type == "currency") or has_decimal or (not num.is_integer())
             if cur_sym:
-                fmt = f"{cur_sym}#,##0.00" if (has_decimal or not num.is_integer()) else f"{cur_sym}#,##0"
-                return (int(num) if num.is_integer() and not has_decimal else num), fmt
+                if neg_paren:
+                    fmt = f"{cur_sym}#,##0.00;{cur_sym}(#,##0.00)" if keep_two_dec else f"{cur_sym}#,##0;{cur_sym}(#,##0)"
+                else:
+                    fmt = f"{cur_sym}#,##0.00" if keep_two_dec else f"{cur_sym}#,##0"
+                return (int(num) if num.is_integer() and not keep_two_dec else num), fmt
+            if neg_paren:
+                fmt = "#,##0.00;(#,##0.00)" if (has_comma or keep_two_dec) else "#,##0;(#,##0)"
+                return (int(num) if num.is_integer() and not keep_two_dec else num), fmt
             if has_comma:
-                fmt = "#,##0.00" if (has_decimal or not num.is_integer()) else "#,##0"
-                return (int(num) if num.is_integer() and not has_decimal else num), fmt
-            if num.is_integer():
+                fmt = "#,##0.00" if keep_two_dec else "#,##0"
+                return (int(num) if num.is_integer() and not keep_two_dec else num), fmt
+            if num.is_integer() and not (style_preset == "general" and has_decimal):
                 return int(num), "0"
+            if style_preset == "general" and has_decimal:
+                return num, "0.00"
             return num, "0.##"
         except ValueError:
             return text, "@"
 
-    if _PURE_SHORT_NUMBER_RE.match(text):
+    if style_preset != "general" and _PURE_SHORT_NUMBER_RE.match(text):
         if "." in text:
             return float(text), "0.##"
         return int(text), "0"
@@ -165,7 +218,10 @@ def _populate_worksheet(ws: Any, sheet_data: Dict[str, Any]) -> None:
     col_widths = [_display_width(h) + 4 for h in headers]
 
     def _is_note_column(header_text: str) -> bool:
-        return any(k in header_text for k in ("备注", "蓝光", "彩点", "面容", "拆修", "扣费", "说明"))
+        return any(
+            k in header_text.lower()
+            for k in ("备注", "蓝光", "彩点", "面容", "拆修", "扣费", "扣钱", "扣款", "弹窗", "说明", "规则", "注意", "详细", "奖惩", "note", "remark")
+        )
 
     def _is_capacity_column(header_text: str) -> bool:
         return any(k in header_text for k in ("容量", "内存", "配置", "规格"))
@@ -173,6 +229,18 @@ def _populate_worksheet(ws: Any, sheet_data: Dict[str, Any]) -> None:
     def _is_non_bold_id_column(header_text: str) -> bool:
         return _is_capacity_column(header_text) or any(
             k in header_text for k in ("型号", "机型", "系列", "编码", "代号", "序号", "编号")
+        )
+
+    def _is_general_text_id_column(header_text: str) -> bool:
+        hl = header_text.strip().lower()
+        if hl in ("序号", "no", "no."):
+            return False
+        return any(
+            k in hl
+            for k in (
+                "编号", "单号", "发票号", "代码", "编码", "工号", "账号", "卡号", "税号", "证件",
+                "电话", "手机", "邮编", "日期", "时间", "凭证", "科目", "id", "code", "date", "phone", "tel",
+            )
         )
 
     # 写入第 1 行苹果绿表头
@@ -221,7 +289,12 @@ def _populate_worksheet(ws: Any, sheet_data: Dict[str, Any]) -> None:
                 continue
 
             effective_type = "text" if (style_preset == "quotation" and _is_capacity_column(h_name)) else c_type
-            typed_val, num_fmt = _parse_typed_cell(raw_cell, effective_type)
+            typed_val, num_fmt = _parse_typed_cell(
+                raw_cell,
+                effective_type,
+                style_preset=style_preset,
+                is_id_or_text_col=(style_preset == "general" and _is_general_text_id_column(h_name)),
+            )
             cell = ws.cell(row=r_idx, column=c_idx, value=typed_val)
             cell.border = cell_border
 
@@ -234,7 +307,7 @@ def _populate_worksheet(ws: Any, sheet_data: Dict[str, Any]) -> None:
                 else:
                     cell.font = price_font
                 cell.alignment = Alignment(
-                    horizontal="right" if (style_preset == "general" and ("," in num_fmt or any(s in num_fmt for s in ("¥", "$", "€", "£", "%")))) else "center",
+                    horizontal="right" if (style_preset == "general" and ("," in num_fmt or "." in num_fmt or any(s in num_fmt for s in ("¥", "$", "€", "£", "%")))) else "center",
                     vertical="center",
                 )
             elif _is_note_column(h_name) or "\n" in raw_cell or _display_width(raw_cell) > 18:
@@ -279,6 +352,8 @@ def _populate_worksheet(ws: Any, sheet_data: Dict[str, Any]) -> None:
         ws.column_dimensions[get_column_letter(c_idx)].width = width
 
     ws.freeze_panes = "A2"
+    if style_preset == "general" and rows and headers:
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{len(rows) + 1}"
 
 
 def build_xlsx_bytes(sheets: List[Dict[str, Any]]) -> bytes:

@@ -340,6 +340,15 @@
                     </div>
 
                     <div style="display: flex; align-items: center; gap: 4px; flex-shrink: 0">
+                      <el-button
+                        size="small"
+                        text
+                        :disabled="extracting || rotatingQueueId === item.id"
+                        title="顺时针旋转 90°（纠正横拍单据）"
+                        @click="rotateQueueItem(idx)"
+                      >
+                        ↻ 90°
+                      </el-button>
                       <el-button v-if="idx > 0" size="small" text @click="moveQueueItem(idx, -1)">↑</el-button>
                       <el-button
                         v-if="idx < queue.length - 1"
@@ -1003,7 +1012,7 @@ import CommandPalette, { type CommandItem } from "./components/CommandPalette.vu
 import ModelDictDialog from "./components/ModelDictDialog.vue";
 import TableEditorPanel from "./components/TableEditorPanel.vue";
 import { useTheme } from "./composables/useTheme";
-import { splitLongImageSmart } from "./utils/imageCompressor";
+import { rotateImageFile90, splitLongImageSmart } from "./utils/imageCompressor";
 import {
   checkpointEntryToFile,
   clearBatchCheckpoint,
@@ -1110,6 +1119,7 @@ const uploaderAnchorRef = ref<HTMLElement | null>(null);
 const editorAnchorRef = ref<HTMLElement | null>(null);
 
 const queue = ref<QueuedImage[]>([]);
+const rotatingQueueId = ref<string>("");
 const quotations = ref<QuotationGroup[]>([]);
 const progressItems = ref<ProgressEntry[]>([]);
 const lastBatchJobUid = ref("");
@@ -1488,6 +1498,29 @@ function moveQueueItem(idx: number, delta: number) {
   const arr = [...queue.value];
   [arr[idx], arr[target]] = [arr[target], arr[idx]];
   queue.value = arr;
+}
+
+async function rotateQueueItem(idx: number) {
+  const target = queue.value[idx];
+  if (!target || rotatingQueueId.value) return;
+  rotatingQueueId.value = target.id;
+  try {
+    const rotatedFile = await rotateImageFile90(target.file);
+    const nextUrl = URL.createObjectURL(rotatedFile);
+    const oldUrl = target.previewUrl;
+    const arr = [...queue.value];
+    if (arr[idx] && arr[idx].id === target.id) {
+      arr[idx] = { ...target, file: rotatedFile, previewUrl: nextUrl };
+      queue.value = arr;
+      if (!lastBatchSnapshot.value.some((s) => s.previewUrl === oldUrl)) {
+        URL.revokeObjectURL(oldUrl);
+      }
+    } else {
+      URL.revokeObjectURL(nextUrl);
+    }
+  } finally {
+    rotatingQueueId.value = "";
+  }
 }
 
 function removeQueueItem(idx: number) {

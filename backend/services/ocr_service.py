@@ -259,10 +259,52 @@ def _is_empty_or_placeholder(val: str) -> bool:
     return bool(_PLACEHOLDER_SYMBOL_RE.match(s))
 
 
+_MULTI_CURRENCY_PREFIX_RE = re.compile(
+    r"^(?:US\$|HK\$|NT\$|AU\$|CA\$|S\$|RMB|CNY|USD|EUR|GBP|JPY|HKD|[¥￥$€£])\s*",
+    re.IGNORECASE,
+)
+
+
+def _parse_financial_number(val: str) -> Optional[float]:
+    """
+    通用财务数值解析器：
+    - 支持会计负数括号：(1,234.56) / （500.00） / ¥(120.50) / ($88.00) -> 负 float；
+    - 支持多币种前缀（US$ / HK$ / RMB / CNY / USD / EUR / ¥ / $ / € / £）与千分位逗号；
+    - 排除空占位符、百分比与非数值文本（如日期、编号区间），返回 None。
+    """
+    raw = _strip_placeholder_quotes(str(val or "")).strip()
+    if not raw or _is_empty_or_placeholder(raw) or "%" in raw:
+        return None
+    neg_paren = False
+    s = raw
+    # 外层币种 + 括号，如 ¥(1,234.56) / US$(50.00)
+    s_no_cur = _MULTI_CURRENCY_PREFIX_RE.sub("", s, count=1).strip()
+    if (s_no_cur.startswith("(") and s_no_cur.endswith(")")) or (s_no_cur.startswith("（") and s_no_cur.endswith("）")):
+        neg_paren = True
+        s = s_no_cur[1:-1].strip()
+    # 括号内带币种，如 ($1,234.56) / (¥500.00)
+    s = _MULTI_CURRENCY_PREFIX_RE.sub("", s, count=1).strip()
+    s = s.replace(",", "").replace(" ", "")
+    if not s or not re.match(r"^[+-]?\d+(?:\.\d+)?$", s):
+        return None
+    try:
+        num = float(s)
+        if neg_paren:
+            num = -abs(num)
+        return num
+    except ValueError:
+        return None
+
+
 def _looks_numeric(val: str) -> bool:
     if _is_empty_or_placeholder(val):
         return True
-    cleaned = val.strip().replace(",", "").replace("¥", "").replace("$", "").replace("€", "").replace("%", "")
+    raw = _strip_placeholder_quotes(str(val or "")).strip()
+    if _parse_financial_number(raw) is not None:
+        return True
+    if raw.endswith("%"):
+        return _parse_financial_number(raw[:-1]) is not None
+    cleaned = raw.replace(",", "").replace("¥", "").replace("￥", "").replace("$", "").replace("€", "").replace("£", "").replace("%", "")
     if not cleaned or _is_empty_or_placeholder(cleaned):
         return True
     try:
@@ -273,7 +315,7 @@ def _looks_numeric(val: str) -> bool:
 
 
 def _infer_col_type(values: List[str]) -> str:
-    non_empty = [v.strip() for v in values if v and v.strip()]
+    non_empty = [v.strip() for v in values if v and v.strip() and not _is_empty_or_placeholder(v)]
     if not non_empty:
         return "text"
     # 带前导零编号（如 001042）强制保持文本，防止 Excel 丢零
@@ -285,7 +327,11 @@ def _infer_col_type(values: List[str]) -> str:
     if pct_hits == total or (total >= 2 and pct_hits / total >= 0.6):
         return "percent"
 
-    cur_symbol_hits = sum(1 for v in non_empty if v.startswith(("¥", "$", "€", "£")) and _looks_numeric(v))
+    cur_symbol_hits = sum(
+        1
+        for v in non_empty
+        if (_MULTI_CURRENCY_PREFIX_RE.match(v.lstrip("(（")) is not None) and _looks_numeric(v)
+    )
     if cur_symbol_hits >= 1 and (cur_symbol_hits / total >= 0.5):
         return "currency"
 
@@ -1430,11 +1476,305 @@ def merge_sheets_into_single_quotation(
     return _global_post_clean_and_audit(result_sheet, doc_type=doc_type)
 
 
+def _is_subtotal_row_label(row: List[str]) -> bool:
+    for cell in (row or [])[:3]:
+        s = str(cell or "").strip().lower()
+        if s in {"小计", "subtotal"} or any(s.startswith(p) for p in ("小计", "subtotal:", "分项小计")):
+            return True
+    return False
+
+
+def _audit_general_table_math(
+    sheet: Dict[str, Any],
+    *,
+    check_horizontal: bool = True,
+    check_vertical: bool = True,
+    check_balance: bool = True,
+) -> int:
+    """
+    零 Token 财务/发票/银行流水通用表格数学对账自检（绝不擅自改写识别数字，仅挂精确差额标黄告警）：
+    1. 横向单行公式：数量 × 单价 == 金额、金额 + 税额 == 价税合计（单图/切片阶段即可触发并联动 Hydrogen 看图复核）；
+    2. 纵向汇总对账：小计 / 合计 / 总计 行 == 上方明细（或分层小计）之和（仅整表合并后运行，容差 ±0.02）；
+    3. 银行流水余额递推：自动识别正序/倒序与收支方向（主导方向命中率 >= 65% 时启用），精准定位余额跳变异常行。
+    返回本次新增数学对账告警数。
+    """
+    headers: List[str] = sheet.get("headers") or []
+    rows: List[List[str]] = sheet.get("rows") or []
+    col_types: List[str] = sheet.get("col_types") or []
+    if not headers or not rows:
+        return 0
+
+    sec_headers_set = set(int(x) for x in (sheet.get("section_header_rows") or []))
+    warnings: List[Dict[str, Any]] = list(sheet.get("warnings") or [])
+    warn_pos = {(int(w.get("row", -1)), int(w.get("col", -1))) for w in warnings}
+    added = 0
+
+    def _add_math_warn(r_i: int, c_i: int, reason: str) -> None:
+        nonlocal added
+        if 0 <= r_i < len(rows) and 0 <= c_i < len(headers) and (r_i, c_i) not in warn_pos:
+            warn_pos.add((r_i, c_i))
+            warnings.append({"row": r_i, "col": c_i, "reason": reason})
+            added += 1
+
+    norm_hdrs = [_norm_header(h) for h in headers]
+
+    # 1. 横向单行公式对账（数量 × 单价 = 金额；金额 + 税额 = 价税合计）
+    if check_horizontal:
+        qty_col: Optional[int] = None
+        unit_price_col: Optional[int] = None
+        amount_col: Optional[int] = None
+        tax_col: Optional[int] = None
+        gross_col: Optional[int] = None
+
+        for ci, hn in enumerate(norm_hdrs):
+            if qty_col is None and any(k in hn for k in ("数量", "件数", "qty", "quantity")) and "金额" not in hn:
+                qty_col = ci
+            elif unit_price_col is None and any(k in hn for k in ("单价", "unitprice", "不含税单价")):
+                unit_price_col = ci
+            elif gross_col is None and any(k in hn for k in ("价税合计", "含税金额", "含税总价", "含税合计", "totalamount")):
+                gross_col = ci
+            elif tax_col is None and any(k in hn for k in ("税额", "增值税额", "taxamount")) and "税率" not in hn and "含税" not in hn:
+                tax_col = ci
+            elif amount_col is None and (
+                hn in {"金额", "总价", "小计", "合价", "amount", "subtotal"}
+                or any(k in hn for k in ("不含税金额", "金额(", "金额（", "小计金额"))
+            ) and not any(bad in hn for bad in ("含税", "税额", "单价", "余额", "借方", "贷方")):
+                amount_col = ci
+
+        for r_i, r in enumerate(rows):
+            if r_i in sec_headers_set or _is_summary_row(r):
+                continue
+            if (
+                qty_col is not None
+                and unit_price_col is not None
+                and amount_col is not None
+                and len({qty_col, unit_price_col, amount_col}) == 3
+                and max(qty_col, unit_price_col, amount_col) < len(r)
+            ):
+                qv = _parse_financial_number(r[qty_col])
+                pv = _parse_financial_number(r[unit_price_col])
+                av = _parse_financial_number(r[amount_col])
+                if qv is not None and pv is not None and av is not None:
+                    calc = qv * pv
+                    tol = max(0.02, abs(av) * 0.0005)
+                    if abs(calc - av) > tol:
+                        diff = av - calc
+                        _add_math_warn(
+                            r_i,
+                            amount_col,
+                            f"数学对账提示：数量({qv:g}) × 单价({pv:g}) = {calc:,.2f}，与识别金额「{str(r[amount_col]).strip()}」相差 {diff:+,.2f}，请对照原图核对",
+                        )
+
+            if (
+                amount_col is not None
+                and tax_col is not None
+                and gross_col is not None
+                and len({amount_col, tax_col, gross_col}) == 3
+                and max(amount_col, tax_col, gross_col) < len(r)
+            ):
+                av = _parse_financial_number(r[amount_col])
+                tv = _parse_financial_number(r[tax_col])
+                gv = _parse_financial_number(r[gross_col])
+                if av is not None and tv is not None and gv is not None:
+                    calc_g = av + tv
+                    if abs(calc_g - gv) > 0.02:
+                        diff_g = gv - calc_g
+                        _add_math_warn(
+                            r_i,
+                            gross_col,
+                            f"数学对账提示：金额({av:,.2f}) + 税额({tv:,.2f}) = {calc_g:,.2f}，与价税合计「{str(r[gross_col]).strip()}」相差 {diff_g:+,.2f}，请对照原图核对",
+                        )
+
+    # 2. 纵向小计 / 合计 / 总计对账
+    if check_vertical:
+        _non_sum_kws = (
+            "序号", "编号", "单价", "税率", "百分比", "比例", "占比", "余额", "结余",
+            "日期", "时间", "年份", "月份", "电话", "手机", "账号", "卡号", "编码", "代码",
+            "凭证", "科目", "邮编", "id", "code", "price", "rate", "balance", "date", "phone",
+        )
+        summable_cols: List[int] = []
+        for ci, hn in enumerate(norm_hdrs):
+            ct = col_types[ci] if ci < len(col_types) else ""
+            if ct in ("percent", "date"):
+                continue
+            if any(k in hn for k in _non_sum_kws):
+                continue
+            # 跳过包含明显编号/前导零/长数字(>11位)的列
+            vals_ci = [str(r[ci]).strip() for r in rows if ci < len(r) and str(r[ci]).strip() and not _is_empty_or_placeholder(str(r[ci]))]
+            if not vals_ci:
+                continue
+            if any(re.match(r"^0\d+$", v.replace(",", "")) for v in vals_ci):
+                continue
+            if any(v.replace(",", "").isdigit() and len(v.replace(",", "")) >= 11 for v in vals_ci):
+                continue
+            num_ok = sum(1 for v in vals_ci if _parse_financial_number(v) is not None)
+            if num_ok >= 2 and (num_ok / len(vals_ci)) >= 0.7:
+                summable_cols.append(ci)
+
+        if summable_cols:
+            seg_detail_rows: List[int] = []
+            seg_subtotal_rows: List[int] = []
+            all_detail_rows_since_total: List[int] = []
+            for r_i, r in enumerate(rows):
+                if r_i in sec_headers_set:
+                    seg_detail_rows = []
+                    seg_subtotal_rows = []
+                    all_detail_rows_since_total = []
+                    continue
+                if _is_subtotal_row_label(r):
+                    for ci in summable_cols:
+                        if ci >= len(r):
+                            continue
+                        tot_v = _parse_financial_number(r[ci])
+                        if tot_v is None:
+                            continue
+                        part_nums = [
+                            _parse_financial_number(rows[dr][ci])
+                            for dr in seg_detail_rows
+                            if ci < len(rows[dr])
+                        ]
+                        valid_nums = [x for x in part_nums if x is not None]
+                        if len(valid_nums) >= 2:
+                            calc_s = sum(valid_nums)
+                            if abs(calc_s - tot_v) > 0.02:
+                                diff_s = tot_v - calc_s
+                                _add_math_warn(
+                                    r_i,
+                                    ci,
+                                    f"数学对账提示：上方 {len(valid_nums)} 项明细之和为 {calc_s:,.2f}，与本行小计「{str(r[ci]).strip()}」相差 {diff_s:+,.2f}，请核对是否错读或漏行",
+                                )
+                    seg_subtotal_rows.append(r_i)
+                    seg_detail_rows = []
+                elif _is_summary_row(r):
+                    # 若上方存在 >=2 个小计行，用小计行之和对账避免重复累加；否则用全部明细行之和对账
+                    source_rows = seg_subtotal_rows if len(seg_subtotal_rows) >= 2 else all_detail_rows_since_total
+                    for ci in summable_cols:
+                        if ci >= len(r):
+                            continue
+                        tot_v = _parse_financial_number(r[ci])
+                        if tot_v is None:
+                            continue
+                        part_nums = [
+                            _parse_financial_number(rows[dr][ci])
+                            for dr in source_rows
+                            if ci < len(rows[dr])
+                        ]
+                        valid_nums = [x for x in part_nums if x is not None]
+                        if len(valid_nums) >= 2:
+                            calc_s = sum(valid_nums)
+                            if abs(calc_s - tot_v) > 0.02:
+                                diff_s = tot_v - calc_s
+                                src_label = "小计" if len(seg_subtotal_rows) >= 2 else "明细"
+                                _add_math_warn(
+                                    r_i,
+                                    ci,
+                                    f"数学对账提示：上方 {len(valid_nums)} 项{src_label}之和为 {calc_s:,.2f}，与本行合计「{str(r[ci]).strip()}」相差 {diff_s:+,.2f}，请核对是否错读或漏行",
+                                )
+                    seg_detail_rows = []
+                    seg_subtotal_rows = []
+                    all_detail_rows_since_total = []
+                else:
+                    seg_detail_rows.append(r_i)
+                    all_detail_rows_since_total.append(r_i)
+
+    # 3. 银行流水 / 流水账余额递推对账（自动探测正序/倒序与收支符号方向，主导命中 >= 65% 才启用防误报）
+    if check_balance:
+        bal_col: Optional[int] = None
+        in_col: Optional[int] = None
+        out_col: Optional[int] = None
+        net_col: Optional[int] = None
+
+        for ci, hn in enumerate(norm_hdrs):
+            if bal_col is None and any(k in hn for k in ("余额", "结余", "balance")) and "期初" not in hn:
+                bal_col = ci
+            elif in_col is None and any(k in hn for k in ("收入", "存入", "贷方", "收款", "转入", "credit", "deposit", "income")):
+                in_col = ci
+            elif out_col is None and any(k in hn for k in ("支出", "取出", "借方", "付款", "转出", "debit", "withdraw", "expense")):
+                out_col = ci
+        if bal_col is not None and in_col is None and out_col is None:
+            for ci, hn in enumerate(norm_hdrs):
+                if ci != bal_col and any(k in hn for k in ("交易金额", "发生额", "变动金额", "收支金额", "金额", "amount")):
+                    net_col = ci
+                    break
+
+        if bal_col is not None and (in_col is not None or out_col is not None or net_col is not None):
+            # 抽取有效余额交易行序列
+            tx_rows: List[Tuple[int, float, float]] = []
+            for r_i, r in enumerate(rows):
+                if r_i in sec_headers_set or _is_summary_row(r) or bal_col >= len(r):
+                    continue
+                bv = _parse_financial_number(r[bal_col])
+                if bv is None:
+                    continue
+                if net_col is not None:
+                    nv = _parse_financial_number(r[net_col]) if net_col < len(r) else None
+                    if nv is None:
+                        continue
+                    tx_rows.append((r_i, bv, nv))
+                else:
+                    iv = (_parse_financial_number(r[in_col]) or 0.0) if (in_col is not None and in_col < len(r)) else 0.0
+                    ov = (_parse_financial_number(r[out_col]) or 0.0) if (out_col is not None and out_col < len(r)) else 0.0
+                    tx_rows.append((r_i, bv, iv - ov))
+
+            if len(tx_rows) >= 3:
+                # 在前 15 对相邻记录上自动探测 (顺序: asc/desc, 方向: +1/-1)
+                sample_pairs = list(range(min(len(tx_rows) - 1, 15)))
+                best_cfg: Optional[Tuple[str, int]] = None
+                best_hits = 0
+                second_hits = 0
+                for order in ("asc", "desc"):
+                    for sign in (1, -1):
+                        hits = 0
+                        for idx in sample_pairs:
+                            _, b_a, n_a = tx_rows[idx]
+                            _, b_b, n_b = tx_rows[idx + 1]
+                            if order == "asc":
+                                if abs((b_a + sign * n_b) - b_b) <= 0.02:
+                                    hits += 1
+                            else:
+                                if abs((b_b + sign * n_a) - b_a) <= 0.02:
+                                    hits += 1
+                        if hits > best_hits:
+                            second_hits = best_hits
+                            best_hits = hits
+                            best_cfg = (order, sign)
+                        elif hits > second_hits:
+                            second_hits = hits
+
+                min_ratio = 0.50 if len(sample_pairs) <= 5 else 0.65
+                if best_cfg is not None and best_hits >= 2 and best_hits > second_hits and (best_hits / max(1, len(sample_pairs))) >= min_ratio:
+                    order, sign = best_cfg
+                    for idx in range(len(tx_rows) - 1):
+                        r_a, b_a, n_a = tx_rows[idx]
+                        r_b, b_b, n_b = tx_rows[idx + 1]
+                        if order == "asc":
+                            expected = b_a + sign * n_b
+                            if abs(expected - b_b) > 0.02:
+                                diff_b = b_b - expected
+                                _add_math_warn(
+                                    r_b,
+                                    bal_col,
+                                    f"流水余额对账提示：按上行推算余额应为 {expected:,.2f}，与识别值「{str(rows[r_b][bal_col]).strip()}」相差 {diff_b:+,.2f}，请核对该行收支或余额",
+                                )
+                        else:
+                            expected = b_b + sign * n_a
+                            if abs(expected - b_a) > 0.02:
+                                diff_b = b_a - expected
+                                _add_math_warn(
+                                    r_a,
+                                    bal_col,
+                                    f"流水余额对账提示：按下行推算余额应为 {expected:,.2f}，与识别值「{str(rows[r_a][bal_col]).strip()}」相差 {diff_b:+,.2f}，请核对该行收支或余额",
+                                )
+
+    sheet["warnings"] = warnings
+    return added
+
+
 def _global_post_clean_and_audit(sheet: Dict[str, Any], doc_type: str = "auto") -> Dict[str, Any]:
     """
     合表后全局二次精洗与异常逻辑自检：
     - 先识别当前表是「报价单」还是「通用多场景表格」并写入 style_preset；
-    - 通用表格仅保留原始结构与原有 warnings，严禁运行报价单专属的容量/成色档位自检与去重规则；
+    - 通用表格保留原始结构并运行零 Token 财务数学对账自检（纵向小计/合计 + 横向公式 + 流水余额递推），严禁运行报价单专属去重规则；
     - 报价单则执行跨块幽灵行剔除、网络型号分组一致性纠偏、xxx系列误填回填与价格逻辑自检。
     """
     headers: List[str] = sheet.get("headers") or []
@@ -1445,7 +1785,11 @@ def _global_post_clean_and_audit(sheet: Dict[str, Any], doc_type: str = "auto") 
     is_quote = _is_quotation_sheet(headers, rows, sheet.get("name", ""), doc_type)
     sheet["style_preset"] = "quotation" if is_quote else "general"
 
-    if not headers or not rows or not is_quote:
+    if not headers or not rows:
+        return sheet
+
+    if not is_quote:
+        _audit_general_table_math(sheet, check_horizontal=True, check_vertical=True, check_balance=True)
         return sheet
 
     roles = _detect_column_roles(headers)
@@ -3432,20 +3776,15 @@ def _norm_general_cell(val: str) -> Tuple[str, bool]:
     raw = str(val or "").strip()
     if _is_empty_or_placeholder(raw):
         return "", False
-    # 数值/金额/百分比判定
-    num_cand = re.sub(r"[¥￥$€£,\s]", "", raw)
-    is_pct = num_cand.endswith("%")
-    num_core = num_cand[:-1] if is_pct else num_cand
-    if re.match(r"^[+-]?\d+(?:\.\d+)?$", num_core):
-        try:
-            f_val = float(num_core)
-            if f_val == int(f_val):
-                norm_n = str(int(f_val))
-            else:
-                norm_n = f"{f_val:.8f}".rstrip("0").rstrip(".")
-            return (f"{norm_n}%" if is_pct else norm_n), True
-        except Exception:
-            pass
+    # 数值/金额/百分比判定（原生支持会计负数括号 (1,234.56) 与多币种前缀 US$/HK$/RMB）
+    is_pct = raw.endswith("%")
+    fin_num = _parse_financial_number(raw[:-1] if is_pct else raw)
+    if fin_num is not None:
+        if fin_num == int(fin_num):
+            norm_n = str(int(fin_num))
+        else:
+            norm_n = f"{fin_num:.8f}".rstrip("0").rstrip(".")
+        return (f"{norm_n}%" if is_pct else norm_n), True
     s = raw.lower()
     s = (
         s.replace("（", "(").replace("）", ")").replace("＋", "+").replace("／", "/")
@@ -4311,6 +4650,7 @@ def extract_tables_from_image(
             "NEVER move the leftmost column header into `sheet.name` and start `headers` from column 2, and NEVER merge column 0 and column 1 into a single column! "
             "VISUAL HEADER ANCHOR RULE: If there is a bright RED horizontal divider bar near the top of the image, the strip ABOVE the red bar is a copied visual column-header reference—use it ONLY to keep exact column names and left-to-right column alignment, and put ONLY the data rows BELOW the red bar into `rows`. "
             "MULTI-TABLE SEPARATION RULE: If the image contains multiple structurally distinct tables (for example an invoice header block at the top and an itemized table below), output each distinct table as a separate item in `sheets` with a concise `name`. "
+            "MULTI-ROW GROUPED HEADERS: When a table has 2-tier grouped column headers (e.g. a top parent header like '本期发生额' spanning sub-headers '借方' and '贷方'), flatten each column header as 'Parent-Sub' (e.g. '本期发生额-借方', '本期发生额-贷方') so every column name is unique and self-explanatory. "
             "MERGED CELLS & TEXT FIDELITY: When a left-hand column cell is vertically merged across multiple detail rows (with no internal horizontal border), repeat that exact cell value onto EVERY corresponding row inside that horizontal border box (EXCEPT summary/total rows like '合计'/'小计', which keep their own layout). "
             "If a single grid box wraps text across multiple lines, join all lines inside that box with a single space (never emit literal '\\n' in non-remark cells, and never split one box's stacked lines across different rows). "
             "PIXEL-LEVEL ANTI-HALLUCINATION RULE: Read EVERY character, digit, currency symbol, thousands separator, decimal, percentage, date, leading zero, and code directly from the image pixels—NEVER extrapolate, auto-complete, or guess from neighboring rows! Ignore faint diagonal watermarks. If a cell is genuinely blurry, cut off, or unreadable, output empty string '' instead of guessing. "
@@ -4335,7 +4675,7 @@ def extract_tables_from_image(
             "If a tall vertically merged box starts directly below a colored header bar and its label is centered lower down inside that same box, read the real label inside that box and apply it to all rows of that box (NEVER copy the header bar label itself into data rows, and NEVER pull a label across a dark horizontal border from a different box above or below). "
             "SINGLE-BOX INDIVISIBILITY RULE: Treat EVERY single cell box (with NO internal horizontal dividing line) as ONE indivisible cell value! When ONE cell wraps 2 or more lines of text, model names, or stacked codes, join ALL lines inside that single box with a single space (no literal '\\n' in non-remark columns) and repeat that complete value on every row of that box—NEVER split stacked lines across different rows, and NEVER merge two separate rows into one cell. "
             "KEEP EDITION/SPEC LABELS IN THEIR OWN COLUMN: Keep every text token strictly inside the visual column where it is printed (for example edition suffixes printed inside a capacity/spec cell stay in that column; never shift tokens between adjacent columns). "
-            "GENERAL & SUMMARY TABLE FIDELITY: Preserve exact Chinese/English characters verbatim (never substitute lookalike characters and never translate), preserve currency symbols, thousands separators, percentages, dates, range strings, leading zeros, and all '合计/小计/总计' summary rows. Represent structurally distinct tables or repeated sub-header blocks as items in `sheets` with their exact `headers` (do NOT mix repeated header rows into `rows`). Keep '-' or blank placeholder columns so column counts stay aligned. "
+            "GENERAL & SUMMARY TABLE FIDELITY: Preserve exact Chinese/English characters verbatim (never substitute lookalike characters and never translate), preserve currency symbols, thousands separators, accounting negative parentheses like (1,234.56), percentages, dates, range strings, leading zeros, and all '合计/小计/总计' summary rows. When a table has 2-tier grouped column headers (e.g. '本期发生额' spanning '借方' and '贷方'), flatten each column header as 'Parent-Sub' (e.g. '本期发生额-借方', '本期发生额-贷方'). Represent structurally distinct tables or repeated sub-header blocks as items in `sheets` with their exact `headers` (do NOT mix repeated header rows into `rows`). Keep '-' or blank placeholder columns so column counts stay aligned. "
             "STRICT PIXEL-LEVEL ANTI-HALLUCINATION RULE: Read EVERY digit, letter, code, capacity, and Chinese character directly from the image pixels—NEVER auto-complete, extrapolate, or carry over a value across a horizontal grid border when the adjacent code/identifier changed! Completely ignore faint diagonal background watermarks. If a cell is genuinely blurry, clipped, or unreadable, output empty string '' instead of guessing. "
             + right_col_rule
             + "Set `title` to the main document title visible in the image. Put non-tabular page notices, rules, disclaimers, or top legend/grade-definition mini-tables (when main data rows exist below) into `document_notes` rather than mixing them into data rows. "
@@ -4746,11 +5086,16 @@ def extract_tables_from_image(
         )
         dual_verified = True
 
-    # 无论双模型一致还是单模型降级：先零成本拆回连续多行同款粘连容量，对不上行数则标黄交由 Hydrogen 看图复核
+    # 无论双模型一致还是单模型降级：
+    # - 报价单：先零成本拆回连续多行同款粘连容量，对不上行数则标黄交由 Hydrogen 看图复核；
+    # - 通用财务/发票表：先跑横向单行公式预检（数量×单价=金额 / 金额+税额=价税合计），异常格联动 Hydrogen 看图复核 1 次！
     for rsh in raw_sheets:
-        _repair_glued_capacity_in_sheet(rsh, flag_unresolved=True)
+        if rsh.get("style_preset") == "general":
+            _audit_general_table_math(rsh, check_horizontal=True, check_vertical=False, check_balance=False)
+        else:
+            _repair_glued_capacity_in_sheet(rsh, flag_unresolved=True)
 
-    # 仅当存在未解决分歧/粘连标黄格时：1) 先用 0 Token 云端字典预消歧省下 Hydrogen 额度；2) 若开启内联 Hydrogen 则使用 high 分辨率+充足预算复核
+    # 仅当存在未解决分歧/粘连/单行数学公式异常标黄格时：1) 先用 0 Token 云端字典预消歧省下 Hydrogen 额度；2) 若开启内联 Hydrogen 则使用 high 分辨率+充足预算复核
     if dual_verified or dual_verify:
         remaining_warns = sum(len(sh.get("warnings") or []) for sh in raw_sheets)
         if remaining_warns > 0 and dict_precheck_fn is not None:
@@ -4775,6 +5120,10 @@ def extract_tables_from_image(
 
     merged_sheet = merge_sheets_into_single_quotation(raw_sheets, quote_title, stem, doc_type=norm_doc_type)
     suggest_split = _should_keep_multi_sheets_separate(raw_sheets, doc_type=norm_doc_type)
+    if suggest_split and not any_quote:
+        for rsh in raw_sheets:
+            if rsh.get("style_preset") == "general":
+                _audit_general_table_math(rsh, check_horizontal=True, check_vertical=True, check_balance=True)
     detected_doc_type = "quotation" if any_quote else "general"
 
     normalized["quote_title"] = quote_title

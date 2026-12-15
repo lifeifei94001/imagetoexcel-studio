@@ -179,7 +179,7 @@
       "
     >
       <div v-auto-animate style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-        <template v-if="!mergePerImage && currentSheets.length > 1">
+        <template v-if="isEffectiveSplit && currentSheets.length > 1">
           <button
             v-for="(sh, idx) in currentSheets"
             :key="`${idx}-${sh.name}`"
@@ -190,9 +190,12 @@
           >
             {{ sh.name || `区块${idx + 1}` }}
           </button>
+          <span v-if="mergePerImage && activeQuotation?.suggest_split_sheets" class="gem-pill pill-violet">
+            已按多表自动拆分
+          </span>
         </template>
         <span v-else class="gem-pill pill-violet">
-          {{ mergePerImage && (activeQuotation?.raw_sheets?.length || 0) > 1
+          {{ !isEffectiveSplit && (activeQuotation?.raw_sheets?.length || 0) > 1
             ? `已自动合并 ${activeQuotation?.raw_sheets?.length} 个区块为单 Sheet`
             : activeSheet?.name || "Sheet1" }}
         </span>
@@ -473,10 +476,16 @@ watch(
 
 const activeQuotation = computed(() => props.quotations[activeQuoteIdx.value] || null);
 
+const isEffectiveSplit = computed(() => {
+  const q = activeQuotation.value;
+  if (!q) return false;
+  return (!props.mergePerImage || Boolean(q.suggest_split_sheets)) && (q.raw_sheets?.length || 0) > 1;
+});
+
 const currentSheets = computed<ExtractedSheet[]>(() => {
   const q = activeQuotation.value;
   if (!q) return [];
-  if (props.mergePerImage) return [q.merged_sheet];
+  if (!isEffectiveSplit.value) return [q.merged_sheet];
   return q.raw_sheets?.length ? q.raw_sheets : [q.merged_sheet];
 });
 
@@ -509,7 +518,8 @@ function cloneQuotations(): QuotationGroup[] {
 function getMutableTargetSheet(next: QuotationGroup[]): ExtractedSheet | null {
   const q = next[activeQuoteIdx.value];
   if (!q) return null;
-  if (props.mergePerImage) return q.merged_sheet;
+  const splitThis = (!props.mergePerImage || Boolean(q.suggest_split_sheets)) && (q.raw_sheets?.length || 0) > 1;
+  if (!splitThis) return q.merged_sheet;
   return q.raw_sheets?.[activeSubSheetIdx.value] || q.merged_sheet;
 }
 

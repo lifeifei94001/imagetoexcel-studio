@@ -29,7 +29,8 @@ export async function prepareImageForUpload(file: File, maxBytes = 3.6 * 1024 * 
     const url = URL.createObjectURL(file);
     img.onload = () => {
       URL.revokeObjectURL(url);
-      const maxWidth = 1800;
+      // 宽表高清保护：放宽宽度上限至 2400px（适配 12~20 列宽屏财报/银行流水），超体积时优先降 JPEG 质量保分辨率
+      const maxWidth = 2400;
       const maxHeight = 14000;
       let { width, height } = img;
       const ratio = Math.min(1, maxWidth / width, maxHeight / height);
@@ -55,8 +56,8 @@ export async function prepareImageForUpload(file: File, maxBytes = 3.6 * 1024 * 
               resolve(file);
               return;
             }
-            if (blob.size > maxBytes && quality > 0.8) {
-              tryEncode(0.8);
+            if (blob.size > maxBytes && quality > 0.78) {
+              tryEncode(Number((quality - 0.08).toFixed(2)));
               return;
             }
             if (blob.size >= file.size) {
@@ -196,8 +197,29 @@ function detectExactHeaderBand(
           break;
         }
       }
+      // 两行复合表头延伸检测（如财务报表「本期发生额 -> 借方 / 贷方」）：
+      // 若紧邻 hdrTop 上方 18..75px 内存在贯穿全宽的父表头顶线且总高 <= 165px，一并纳入锚定带防止第 2..N 段丢父表头
+      if (hdrTop > 22) {
+        let parentTop = -1;
+        const pLo = Math.max(0, hdrTop - 75);
+        const pHi = Math.max(0, hdrTop - 18);
+        for (let y = pHi; y >= pLo; y--) {
+          if (lDark[y] >= 0.45 && bDark[y] >= 0.45) {
+            parentTop = y;
+            break;
+          }
+        }
+        if (parentTop >= 0 && hdrBottom - parentTop <= 165) {
+          let lumSum = 0;
+          const span = Math.max(1, hdrTop - parentTop);
+          for (let y = parentTop; y < hdrTop; y++) lumSum += rowMeanLum[y];
+          if (lumSum / span < 244) {
+            hdrTop = parentTop;
+          }
+        }
+      }
       const stripH = hdrBottom - hdrTop;
-      if (stripH >= 20 && stripH <= 130) {
+      if (stripH >= 20 && stripH <= 168) {
         return { topY: hdrTop, bottomY: hdrBottom + 1, firstDataY };
       }
     }
@@ -376,8 +398,8 @@ export async function splitLongImageSmart(file: File): Promise<SmartSlicePlan> {
         return;
       }
 
-      // 1:1 原像素直切：仅在宽度超过 1800px 时按宽限幅，绝不因超长（如 16675px）而纵向压糊！
-      const scale = Math.min(1, 1800 / origW);
+      // 1:1 原像素直切：仅在宽度超过 2400px 时按宽限幅，保护 12~20 列宽屏财报/银行流水清晰度，绝不因超长纵向压糊！
+      const scale = Math.min(1, 2400 / origW);
       const targetW = Math.max(1, Math.round(origW * scale));
       const targetH = Math.max(1, Math.round(origH * scale));
 
@@ -495,4 +517,51 @@ export async function splitLongImageSmart(file: File): Promise<SmartSlicePlan> {
 export async function splitLongImageIntoSlices(file: File): Promise<File[]> {
   const plan = await splitLongImageSmart(file);
   return plan.files;
+}
+
+/** 顺时针旋转图片 90°（用于纠正手机横拍的纸质财务报表、发票与对账单，保留高清原像素）。 */
+export async function rotateImageFile90(file: File): Promise<File> {
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith(".heic") || lower.endsWith(".heif")) {
+    return file;
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      const canvas = document.createElement("canvas");
+      canvas.width = img.height;
+      canvas.height = img.width;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        resolve(file);
+        return;
+      }
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.translate(canvas.width / 2, canvas.height / 2);
+      ctx.rotate(Math.PI / 2);
+      ctx.drawImage(img, -img.width / 2, -img.height / 2);
+
+      const isPng = file.type === "image/png" || lower.endsWith(".png");
+      const outMime = isPng ? "image/png" : "image/jpeg";
+      canvas.toBlob(
+        (blob) => {
+          if (!blob) {
+            resolve(file);
+            return;
+          }
+          resolve(new File([blob], file.name, { type: outMime, lastModified: Date.now() }));
+        },
+        outMime,
+        isPng ? undefined : 0.94
+      );
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve(file);
+    };
+    img.src = url;
+  });
 }
