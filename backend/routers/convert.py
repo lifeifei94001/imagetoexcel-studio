@@ -709,6 +709,7 @@ def _persist_completed_quotation(
         "notice": result.get("notice", ""),
         "detected_doc_type": result.get("detected_doc_type", "quotation"),
         "suggest_split_sheets": suggest_split,
+        "slice_row_ranges": result.get("slice_row_ranges") or [],
         "merged_sheet": merged_sheet,
         "raw_sheets": raw_sheets,
         "plain_text": result.get("plain_text", ""),

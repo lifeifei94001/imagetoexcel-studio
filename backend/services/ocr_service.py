@@ -7,8 +7,22 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from database import _get_clean_env
+
+_DEFAULT_REQUESTS_POST = requests.post
+_GEMINI_HTTP_SESSION = requests.Session()
+_GEMINI_HTTP_ADAPTER = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+_GEMINI_HTTP_SESSION.mount("https://", _GEMINI_HTTP_ADAPTER)
+_GEMINI_HTTP_SESSION.mount("http://", _GEMINI_HTTP_ADAPTER)
+
+
+def _gemini_http_post(url: str, **kwargs: Any) -> requests.Response:
+    """生产环境复用持久 HTTP Keep-Alive 连接池（省去反复 TLS 握手）；单测 monkeypatch requests.post 时自动透传兼容。"""
+    if requests.post is not _DEFAULT_REQUESTS_POST:
+        return requests.post(url, **kwargs)
+    return _GEMINI_HTTP_SESSION.post(url, **kwargs)
 
 GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -692,6 +706,14 @@ def _is_note_header(h: str) -> bool:
             "扣费",
             "扣钱",
             "扣款",
+            "扣项",
+            "减项",
+            "扣分",
+            "加减价",
+            "加价",
+            "减价",
+            "收机标准",
+            "成色要求",
             "弹窗",
             "说明",
             "规则",
@@ -2588,6 +2610,47 @@ def _clean_quotation_rows(
             step2_rows.append(r)
             continue
 
+        # 备注续行自动折叠（如「加减价」列多行换行被拆成的空容量+空价格纯备注续行）：
+        # 仅当无容量、无任何非占位价格、且仅备注列有实质文本且归属上一有效机型行时，折叠并入上一行备注列，彻底消除空价幽灵行
+        if (
+            note_cols_set
+            and step2_rows
+            and idx not in step1_protected
+            and idx not in step1_protected_code
+            and not c_val
+            and not _price_sig(r)
+        ):
+            price_cols_list = roles.get("price_cols") or []
+            has_real_price_cell = any(
+                pi < len(r) and not _is_empty_or_placeholder(r[pi])
+                for pi in price_cols_list
+            )
+            note_entries = [
+                (nc, str(r[nc]).strip())
+                for nc in sorted(note_cols_set)
+                if nc < len(r) and str(r[nc]).strip() and not _is_empty_or_placeholder(r[nc])
+            ]
+            if not has_real_price_cell and note_entries:
+                prev_r = step2_rows[-1]
+                prev_sec_val = prev_r[sec_col].strip() if (sec_col is not None and sec_col < len(prev_r)) else ""
+                prev_m_val = prev_r[model_col].strip() if model_col < len(prev_r) else ""
+                prev_cd_val = prev_r[code_col].strip() if (code_col is not None and code_col < len(prev_r)) else ""
+                same_sec_ok = sec_col is None or prev_sec_val == cur_sec
+                same_model_ok = (not m_val) or (_norm_model_name(m_val) == _norm_model_name(prev_m_val))
+                same_code_ok = (not cur_code_val) or (
+                    code_col is not None and _norm_model_name(cur_code_val) == _norm_model_name(prev_cd_val)
+                )
+                if not _is_summary_row(prev_r) and same_sec_ok and same_model_ok and same_code_ok:
+                    for nc, n_txt in note_entries:
+                        while len(prev_r) <= nc:
+                            prev_r.append("")
+                        old_txt = str(prev_r[nc] or "").strip()
+                        if not old_txt:
+                            prev_r[nc] = n_txt
+                        elif n_txt not in old_txt:
+                            prev_r[nc] = f"{old_txt} {n_txt}"
+                    continue
+
         if not m_val:
             # 若为双模型分歧刻意留空的保护行，原样保留空机型并打断向下继承
             if idx in step1_protected:
@@ -2956,6 +3019,64 @@ def _merge_overlap_row(
     return primary
 
 
+def _merge_overlap_row_and_reconcile_warns(
+    prev_rows: List[List[str]],
+    target_idx: int,
+    next_row: List[str],
+    next_idx: int,
+    prev_roles: Optional[Dict[str, Any]],
+    next_roles: Optional[Dict[str, Any]],
+    prev_warnings: Optional[List[Dict[str, Any]]],
+    next_warnings: Optional[List[Dict[str, Any]]],
+) -> None:
+    """合并切缝重叠行，并在相邻无告警切片干净补齐曾留空格时核销失效的「已留空」幽灵告警；若相邻切片同格也有告警则严守留空。"""
+    before_row = list(prev_rows[target_idx])
+    protected_blank_cols: set = set()
+    if prev_warnings:
+        for w in prev_warnings:
+            try:
+                wr = int(w.get("row", -1))
+                wc = int(w.get("col", -1))
+            except Exception:
+                continue
+            if wr == target_idx and wc >= 0 and _is_protected_blank_warning(w.get("reason", "")):
+                old_v = str(before_row[wc]).strip() if wc < len(before_row) else ""
+                if not old_v:
+                    protected_blank_cols.add(wc)
+
+    next_warn_cols: set = set()
+    if next_warnings:
+        for w in next_warnings:
+            try:
+                if int(w.get("row", -1)) == next_idx:
+                    next_warn_cols.add(int(w.get("col", -1)))
+            except Exception:
+                continue
+
+    merged = _merge_overlap_row(before_row, next_row, prev_roles, next_roles)
+    resolved_cols: set = set()
+    for wc in protected_blank_cols:
+        if wc in next_warn_cols:
+            # 下一段同格同样有告警：绝不盲目填入，维持留空标黄
+            if wc < len(merged):
+                merged[wc] = ""
+        elif wc < len(merged) and str(merged[wc] or "").strip():
+            # 下一段同格无告警且读出干净值：补齐并核销失效的「已留空」告警
+            resolved_cols.add(wc)
+
+    prev_rows[target_idx] = merged
+    if resolved_cols and prev_warnings:
+        prev_warnings[:] = [
+            w
+            for w in prev_warnings
+            if not (
+                int(w.get("row", -1)) == target_idx
+                and int(w.get("col", -1)) in resolved_cols
+                and _is_protected_blank_warning(w.get("reason", ""))
+            )
+        ]
+
+
 def _dedupe_boundary_overlap(
     prev_rows: List[List[str]],
     next_rows: List[List[str]],
@@ -2963,6 +3084,8 @@ def _dedupe_boundary_overlap(
     next_headers: Optional[List[str]] = None,
     max_window: int = 10,
     is_quotation: bool = True,
+    prev_warnings: Optional[List[Dict[str, Any]]] = None,
+    next_warnings: Optional[List[Dict[str, Any]]] = None,
 ) -> int:
     """
     计算前后两段切片在重叠区域的重复行数（动态适配任意前置列布局）：
@@ -3011,7 +3134,9 @@ def _dedupe_boundary_overlap(
         ):
             for i in range(k):
                 target_idx = len(prev_rows) - k + i
-                prev_rows[target_idx] = _merge_overlap_row(prev_rows[target_idx], next_head[i], prev_roles, next_roles)
+                _merge_overlap_row_and_reconcile_warns(
+                    prev_rows, target_idx, next_head[i], i, prev_roles, next_roles, prev_warnings, next_warnings
+                )
             return k
 
     skip = 0
@@ -3029,11 +3154,111 @@ def _dedupe_boundary_overlap(
                 matched_prev = prev_tail_start + p_offset
                 break
         if matched_prev is not None:
-            prev_rows[matched_prev] = _merge_overlap_row(prev_rows[matched_prev], next_head[idx], prev_roles, next_roles)
+            _merge_overlap_row_and_reconcile_warns(
+                prev_rows, matched_prev, next_head[idx], idx, prev_roles, next_roles, prev_warnings, next_warnings
+            )
             skip += 1
         else:
             break
     return skip
+
+
+_HEADER_TIER_PREFIXES = (
+    "高保充新",
+    "中保靓充",
+    "外版无锁靓机",
+    "外版无锁小花",
+    "大花内爆",
+    "小花靓机",
+    "充新",
+    "靓机",
+    "小花",
+    "大花",
+    "外爆",
+    "内爆",
+    "花机",
+    "完美",
+)
+
+
+def _heal_duplicate_headers_across_blocks(sheets: List[Dict[str, Any]]) -> str:
+    """
+    跨区块重复列头自愈（如首块 raw[0] 把「靓机 / 小花」两列均误读为「小花 单机 100%+在保200+」，而后续区块正确区分）：
+    - 在同图等列数且无重名的兄弟区块中寻找主干列最匹配的参考表头，定向替换重名列中的错读列（若为成色前缀误读，保留其原条件后缀）；
+    - 若修复后仍有区块存在重复非占位列头，返回人工核对提醒。
+    """
+    if not sheets:
+        return ""
+    clean_refs_by_len: Dict[int, List[List[str]]] = {}
+    for sh in sheets:
+        hdrs = list(sh.get("headers") or [])
+        if hdrs and not _has_duplicate_meaningful_headers(hdrs):
+            clean_refs_by_len.setdefault(len(hdrs), []).append(hdrs)
+
+    def _lead_tier(text: str) -> str:
+        t = str(text or "").strip()
+        for kw in _HEADER_TIER_PREFIXES:
+            if t.startswith(kw):
+                return kw
+        return ""
+
+    still_dup = False
+    for sh in sheets:
+        hdrs = list(sh.get("headers") or [])
+        if not hdrs or not _has_duplicate_meaningful_headers(hdrs):
+            continue
+        refs = clean_refs_by_len.get(len(hdrs)) or []
+        if refs:
+            # 找出重复列分组
+            norm_groups: Dict[str, List[int]] = {}
+            for ci, h in enumerate(hdrs):
+                raw_h = str(h or "").strip()
+                if not raw_h or _is_empty_or_placeholder(raw_h):
+                    continue
+                nk = _norm_compare_token(raw_h)
+                if nk:
+                    norm_groups.setdefault(nk, []).append(ci)
+            dup_cols = {ci for cols in norm_groups.values() if len(cols) >= 2 for ci in cols}
+
+            # 选择非重名列重合度最高的参考表头
+            best_ref = max(
+                refs,
+                key=lambda rh: sum(
+                    1
+                    for ci in range(len(hdrs))
+                    if ci not in dup_cols
+                    and (
+                        _norm_compare_token(hdrs[ci]) == _norm_compare_token(rh[ci])
+                        or (_lead_tier(hdrs[ci]) and _lead_tier(hdrs[ci]) == _lead_tier(rh[ci]))
+                    )
+                ),
+            )
+            for cols in norm_groups.values():
+                if len(cols) < 2:
+                    continue
+                ref_vals = [str(best_ref[c] or "").strip() for c in cols]
+                if len({_norm_compare_token(v) for v in ref_vals if v}) < len(cols):
+                    continue
+                for c in cols:
+                    cur_h = str(hdrs[c] or "").strip()
+                    ref_h = str(best_ref[c] or "").strip()
+                    if not ref_h:
+                        continue
+                    cur_tier = _lead_tier(cur_h)
+                    ref_tier = _lead_tier(ref_h)
+                    if cur_tier and ref_tier and cur_tier == ref_tier:
+                        # 这一列本身与参考表头成色前缀一致，保留原样
+                        continue
+                    if cur_tier and ref_tier and cur_tier != ref_tier:
+                        # 仅替换误读的成色前缀，完整保留本区块特有的条件后缀（如「单机 100%+在保200+」）
+                        hdrs[c] = ref_tier + cur_h[len(cur_tier) :]
+                    else:
+                        hdrs[c] = ref_h
+            sh["headers"] = hdrs
+        if _has_duplicate_meaningful_headers(sh.get("headers") or []):
+            still_dup = True
+
+    return "表头存在重复列名，建议核对列标题" if still_dup else ""
 
 
 def merge_quotation_slices(
@@ -3042,12 +3267,10 @@ def merge_quotation_slices(
     merge_per_image: bool = True,
     doc_type: str = "auto",
 ) -> Dict[str, Any]:
-    """将同一张超长表格切分后的多段识别结果无损拼接、重叠去重，并自适应报价单与通用表格双模式。"""
+    """将同一张表格（单图独立复核或长图多段切片）无损拼接、重叠去重、跨块表头自愈，并自适应报价单与通用表格双模式。"""
     stem = Path(filename or "extracted").stem
     if not slice_results:
         return _build_demo_result(filename, "excel")
-    if len(slice_results) == 1:
-        return slice_results[0]
 
     quote_title = stem[:28]
     for sr in slice_results:
@@ -3063,29 +3286,36 @@ def merge_quotation_slices(
             notes_parts.append(n)
 
     skipped_empty_slices: List[int] = []
-    data_slices: List[Dict[str, Any]] = []
-    for s_pos, sr in enumerate(slice_results, 1):
+    data_slices: List[Tuple[int, Dict[str, Any]]] = []
+    for s_idx0, sr in enumerate(slice_results):
+        s_pos = s_idx0 + 1
         if sr.get("empty_non_table_slice"):
             skipped_empty_slices.append(s_pos)
             continue
-        data_slices.append(sr)
+        actual_slice_idx = int(sr.get("slice_index")) if sr.get("slice_index") is not None else s_idx0
+        data_slices.append((actual_slice_idx, sr))
 
     if not data_slices:
-        data_slices = list(slice_results)
+        data_slices = [(i, sr) for i, sr in enumerate(slice_results)]
 
     # 先基于所有有效切片综合判定是否为报价单（避免通用长表误用报价单模糊去重）
-    all_slice_sheets = [sh for sr in data_slices for sh in (sr.get("raw_sheets") or sr.get("sheets") or [])]
+    all_slice_sheets = [sh for _, sr in data_slices for sh in (sr.get("raw_sheets") or sr.get("sheets") or [])]
     is_quote_doc = any(
         _is_quotation_sheet(sh.get("headers") or [], sh.get("rows") or [], quote_title or sh.get("name", ""), doc_type)
         for sh in all_slice_sheets
     )
 
     combined_raw_sheets: List[Dict[str, Any]] = []
-    for sr in data_slices:
+    slice_row_ranges_raw: List[Dict[str, int]] = []
+    running_row_cursor = 0
+
+    for actual_s_idx, sr in data_slices:
+        slice_start_row = running_row_cursor
         for sh in (sr.get("raw_sheets") or sr.get("sheets") or []):
             sh_copy = json.loads(json.dumps(sh))
             if not combined_raw_sheets:
                 combined_raw_sheets.append(sh_copy)
+                running_row_cursor += len(sh_copy.get("rows") or [])
                 continue
             prev = combined_raw_sheets[-1]
             prev_name = str(prev.get("name", "")).strip()
@@ -3097,12 +3327,19 @@ def merge_quotation_slices(
                 prev_rows = prev.get("rows") or []
                 next_rows = sh_copy.get("rows") or []
                 skip = _dedupe_boundary_overlap(
-                    prev_rows, next_rows, prev.get("headers"), sh_copy.get("headers"), is_quotation=is_quote_doc
+                    prev_rows,
+                    next_rows,
+                    prev.get("headers"),
+                    sh_copy.get("headers"),
+                    is_quotation=is_quote_doc,
+                    prev_warnings=prev.setdefault("warnings", []),
+                    next_warnings=sh_copy.get("warnings") or [],
                 )
                 trimmed_next = next_rows[skip:]
                 if same_headers:
                     offset = len(prev_rows)
                     prev["rows"] = prev_rows + trimmed_next
+                    running_row_cursor += len(trimmed_next)
                     for w in (sh_copy.get("warnings") or []):
                         wr = int(w.get("row", -1)) - skip
                         if wr >= 0:
@@ -3124,6 +3361,8 @@ def merge_quotation_slices(
                     prev.get("headers"),
                     sh_copy.get("headers"),
                     is_quotation=is_quote_doc,
+                    prev_warnings=prev.setdefault("warnings", []),
+                    next_warnings=sh_copy.get("warnings") or [],
                 )
                 sh_copy["rows"] = (sh_copy.get("rows") or [])[skip:]
                 if skip > 0 and sh_copy.get("warnings"):
@@ -3134,6 +3373,17 @@ def merge_quotation_slices(
                     ]
             if sh_copy.get("rows"):
                 combined_raw_sheets.append(sh_copy)
+                running_row_cursor += len(sh_copy.get("rows") or [])
+        slice_row_ranges_raw.append(
+            {
+                "slice_index": actual_s_idx,
+                "start_row": slice_start_row,
+                "end_row": max(slice_start_row, running_row_cursor),
+            }
+        )
+
+    # 跨区块重复列头自愈（如 raw[0] 双「小花」参考后续区块修复为「靓机 / 小花」）
+    dup_hdr_notice = _heal_duplicate_headers_across_blocks(combined_raw_sheets)
 
     # 切片合并清洗前先收集全图出现过的全部「xxx系列」表头（含内嵌系列小表头），确保苹果 Pro/Air/Mini、华为 Mate pad 等多系列表顶栏正确归一为「型号」
     slice_series_headers: set = set()
@@ -3173,9 +3423,30 @@ def merge_quotation_slices(
         if m_col is not None and m_col < len(m_hdrs) and str(m_hdrs[m_col]).strip().endswith("系列"):
             m_hdrs[m_col] = "型号"
     suggest_split = _should_keep_multi_sheets_separate(combined_raw_sheets, doc_type=doc_type)
+    if suggest_split and not is_quote_doc:
+        for rsh in combined_raw_sheets:
+            if rsh.get("style_preset") == "general":
+                _audit_general_table_math(rsh, check_horizontal=True, check_vertical=True, check_balance=True)
     detected_doc_type = "quotation" if is_quote_doc else "general"
 
-    last_res = data_slices[-1]
+    # 按最终合并表行数校准 slice_row_ranges，供前端「仅补核标黄格」精准定位目标切片
+    final_total_rows = len(merged_sheet.get("rows") or [])
+    if len(slice_results) == 1:
+        slice_row_ranges = [{"slice_index": 0, "start_row": 0, "end_row": final_total_rows}]
+    elif running_row_cursor > 0 and final_total_rows > 0:
+        scale_r = final_total_rows / float(running_row_cursor)
+        slice_row_ranges = [
+            {
+                "slice_index": item["slice_index"],
+                "start_row": min(final_total_rows, int(round(item["start_row"] * scale_r))),
+                "end_row": min(final_total_rows, int(round(item["end_row"] * scale_r))),
+            }
+            for item in slice_row_ranges_raw
+        ]
+    else:
+        slice_row_ranges = slice_row_ranges_raw
+
+    last_res = data_slices[-1][1]
     plain_lines = []
     if merged_sheet.get("headers"):
         plain_lines.append(" | ".join(merged_sheet["headers"]))
@@ -3183,12 +3454,12 @@ def merge_quotation_slices(
         for r in merged_sheet.get("rows") or []:
             plain_lines.append(" | ".join(r))
 
-    total_hydrogen_fixed = sum(int(sr.get("hydrogen_fixed_count") or 0) for sr in data_slices)
-    total_dict_precheck = sum(int(sr.get("dict_precheck_fixed_count") or 0) for sr in data_slices)
-    hydrogen_statuses = [str(sr.get("hydrogen_status") or "") for sr in data_slices if sr.get("hydrogen_status")]
-    hydrogen_err_details = [str(sr.get("hydrogen_detail") or "").strip() for sr in data_slices if sr.get("hydrogen_detail")]
+    total_hydrogen_fixed = sum(int(sr.get("hydrogen_fixed_count") or 0) for _, sr in data_slices)
+    total_dict_precheck = sum(int(sr.get("dict_precheck_fixed_count") or 0) for _, sr in data_slices)
+    hydrogen_statuses = [str(sr.get("hydrogen_status") or "") for _, sr in data_slices if sr.get("hydrogen_status")]
+    hydrogen_err_details = [str(sr.get("hydrogen_detail") or "").strip() for _, sr in data_slices if sr.get("hydrogen_detail")]
 
-    dual_engines = [str(sr.get("engine") or "").strip() for sr in data_slices if "×" in str(sr.get("engine") or "")]
+    dual_engines = [str(sr.get("engine") or "").strip() for _, sr in data_slices if "×" in str(sr.get("engine") or "")]
     single_fallback_slices: List[Tuple[int, str]] = []
     for s_pos, sr in enumerate(slice_results, 1):
         if sr.get("empty_non_table_slice"):
@@ -3197,10 +3468,26 @@ def merge_quotation_slices(
         if sr.get("single_model_fallback") or (dual_engines and "×" not in eng):
             single_fallback_slices.append((s_pos, eng))
 
-    notice_str = (
-        f"长图已分 {len(slice_results)} 段高清切片提取并去重合并"
-        f"（共 {len(merged_sheet.get('rows') or [])} 行 · {'报价单模式' if is_quote_doc else '通用表格模式'}）"
-    )
+    mode_tag = "报价单模式" if is_quote_doc else "通用表格模式"
+    if len(slice_results) == 1:
+        rem_final_warns = len(merged_sheet.get("warnings") or [])
+        if dual_engines:
+            notice_str = (
+                f"双模型交叉核验完成（{mode_tag} · 尚余 {rem_final_warns} 处待核对标黄）"
+                if rem_final_warns > 0
+                else f"双模型交叉核验 100% 一致通过（{mode_tag}）"
+            )
+        elif single_fallback_slices:
+            fb_reason = str(last_res.get("fallback_reason") or "").strip()
+            reason_seg = f"（{fb_reason}）" if fb_reason else ""
+            notice_str = f"⚠️ 轻量模型波动{reason_seg}，已由 {last_res.get('engine') or DEFAULT_GEMINI_MODEL} 单模型保底完成（{mode_tag} · 未双核验，建议抽查）"
+        else:
+            notice_str = f"已通过 {last_res.get('engine') or DEFAULT_GEMINI_MODEL} 多模态引擎完成识别（{mode_tag}）"
+    else:
+        notice_str = (
+            f"长图已分 {len(slice_results)} 段高清切片提取并去重合并"
+            f"（共 {final_total_rows} 行 · {mode_tag}）"
+        )
     if total_dict_precheck > 0:
         notice_str += f" · 字典预消歧 {total_dict_precheck} 处"
     if total_hydrogen_fixed > 0:
@@ -3213,14 +3500,19 @@ def merge_quotation_slices(
         err_hint = _summarize_judge_error(hydrogen_err_details[0]) if hydrogen_err_details else ""
         suffix = f"：{err_hint}" if err_hint else ""
         notice_str += f" · Hydrogen 旗舰通道暂忙{suffix}（残余分歧已标黄）"
-    if single_fallback_slices:
+    if len(slice_results) > 1 and single_fallback_slices:
         seg_str = "、".join(f"第{idx}段" for idx, _ in single_fallback_slices)
         mod_str = "/".join(dict.fromkeys(m for _, m in single_fallback_slices))
         notice_str += f" · ⚠️ 其中{seg_str}由 {mod_str} 单模型保底（未双核验，建议抽查）"
     if skipped_empty_slices:
         skip_str = "、".join(f"第{idx}段" for idx in skipped_empty_slices)
         notice_str += f" · 已自动跳过{skip_str}纯非表格页脚"
-    header_diff_notes = list(dict.fromkeys(str(sr.get("header_diff_notice") or "").strip() for sr in data_slices if sr.get("header_diff_notice")))
+    header_diff_notes = list(
+        dict.fromkeys(
+            [str(sr.get("header_diff_notice") or "").strip() for _, sr in data_slices if sr.get("header_diff_notice")]
+            + ([dup_hdr_notice] if dup_hdr_notice else [])
+        )
+    )
     if header_diff_notes:
         notice_str += f" · {header_diff_notes[0]}"
 
@@ -3247,6 +3539,7 @@ def merge_quotation_slices(
         "dict_precheck_fixed_count": total_dict_precheck,
         "single_model_fallback": bool(single_fallback_slices),
         "header_diff_notice": header_diff_notes[0] if header_diff_notes else "",
+        "slice_row_ranges": slice_row_ranges,
         "notice": notice_str,
     }
 
@@ -3471,7 +3764,7 @@ def _call_single_gemini_model(
             t_pair = _effective_timeout()
             if t_pair is None:
                 return None, last_err or f"Gemini 模型 {model_name} 接近单次安全耗时上限", False
-            resp = requests.post(
+            resp = _gemini_http_post(
                 GEMINI_INTERACTIONS_URL,
                 json=payload,
                 headers=req_headers,
@@ -3501,7 +3794,7 @@ def _call_single_gemini_model(
                 t_pair = _effective_timeout()
                 if t_pair is None:
                     return None, last_err or f"Gemini 模型 {model_name} 接近单次安全耗时上限", False
-                resp = requests.post(GEMINI_INTERACTIONS_URL, json=payload, headers=req_headers, timeout=t_pair)
+                resp = _gemini_http_post(GEMINI_INTERACTIONS_URL, json=payload, headers=req_headers, timeout=t_pair)
         except requests.RequestException as exc:
             all_auth_failed = False
             last_err = f"连接 Gemini 模型 {model_name} 超时或网络异常({type(exc).__name__})"
@@ -4218,7 +4511,22 @@ def _reconcile_dual_headers(
                 continue
             if {p_low, s_low} <= {"容量", "内存"} or {p_low, s_low} <= {"小型号", "网络型号"} or {p_low, s_low} <= {"版本", "网络制式"}:
                 continue
-            diff_item = f"列{ci + 1}({p_clean[:10]} vs {s_clean[:10]})"
+            # 提取公共前缀后的真实分歧片段，避免前 10 字相同时截断成无意义同名对比
+            lcp = 0
+            for ch_a, ch_b in zip(p_clean, s_clean):
+                if ch_a == ch_b:
+                    lcp += 1
+                else:
+                    break
+            if len(p_clean) <= 18 and len(s_clean) <= 18:
+                p_disp, s_disp = p_clean, s_clean
+            elif lcp >= 6:
+                cut = max(0, lcp - 3)
+                p_disp = f"…{p_clean[cut:cut + 20]}"
+                s_disp = f"…{s_clean[cut:cut + 20]}"
+            else:
+                p_disp, s_disp = p_clean[:20], s_clean[:20]
+            diff_item = f"列{ci + 1}({p_disp} vs {s_disp})"
             if diff_item not in header_diffs:
                 header_diffs.append(diff_item)
             if len(header_diffs) >= 3:
@@ -5118,6 +5426,10 @@ def extract_tables_from_image(
                 filename=filename,
             )
 
+    dup_hdr_notice = _heal_duplicate_headers_across_blocks(raw_sheets)
+    if dup_hdr_notice and not header_diff_notice:
+        header_diff_notice = dup_hdr_notice
+
     merged_sheet = merge_sheets_into_single_quotation(raw_sheets, quote_title, stem, doc_type=norm_doc_type)
     suggest_split = _should_keep_multi_sheets_separate(raw_sheets, doc_type=norm_doc_type)
     if suggest_split and not any_quote:
@@ -5143,6 +5455,9 @@ def extract_tables_from_image(
     normalized["slice_index"] = int(slice_index)
     normalized["fallback_reason"] = fallback_reason if not dual_verified else ""
     normalized["header_diff_notice"] = header_diff_notice
+    normalized["slice_row_ranges"] = [
+        {"slice_index": int(slice_index), "start_row": 0, "end_row": len(merged_sheet.get("rows") or [])}
+    ]
     mode_tag = "报价单模式" if any_quote else "通用表格模式"
     if dual_verified:
         rem_final_warns = len(merged_sheet.get("warnings") or [])

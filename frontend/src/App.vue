@@ -694,10 +694,12 @@
             :mode="mode"
             :can-rerun-map="editorCanRerunMap"
             :rerunning-quote-idx="rerunningQuoteIdx"
+            :rejudging-quote-idx="rejudgingQuoteIdx"
             :extracting="extracting"
             @clear-draft="clearDraft"
             @dict-updated="(total: number) => (modelDictCount = total)"
             @rerun-quotation="handleRerunFromEditor"
+            @rejudge-warnings="handleRejudgeWarningsFromEditor"
           />
         </div>
       </template>
@@ -1132,6 +1134,7 @@ const pendingCheckpoint = ref<BatchCheckpointRecord | null>(null);
 const recentBatchArchive = ref<RecentBatchArchive | null>(null);
 const archivePreviewUrls = ref<Record<string, string>>({});
 const rerunningQuoteIdx = ref<number | null>(null);
+const rejudgingQuoteIdx = ref<number | null>(null);
 const stopRequested = ref(false);
 const stoppedByUser = ref(false);
 const networkPaused = ref(false);
@@ -1142,6 +1145,7 @@ let activeKeepAlive: BatchKeepAliveHandle | null = null;
 let activeCheckpointRef: BatchCheckpointRecord | null = null;
 
 const geminiConfigured = ref(false);
+const geminiKeyCount = ref(1);
 const b2Configured = ref(false);
 const activeModel = ref("gemini-3.5-flash-lite");
 const quotaRemaining = ref(50);
@@ -1789,11 +1793,12 @@ async function runBatchIndices(
   const isSingleRerun = Boolean(options?.isSingleRerun);
   const backendItemIndexMap = options?.backendItemIndexMap;
 
-  // 「慢稳准」节流策略：
-  // - 双模型交叉核验开启：严格 1 张图 × 1 切片匀速串行（单片周期 >= 4.5s，每个模型 <= 13 次/分，稳压在 Google 免费 15 RPM 以内！）
-  // - 单模型模式：1 张图 × 2 切片温和并发 + 600ms 间隔，兼顾效率与防 429
+  // 自适应提速与稳准节流策略：
+  // - 读取后端配置 Key 数量：>=2 把 Key 时，第 2..N 段启用 2 并发 + 2.2s 双核节拍；遇任意 RPM 429 自动降速回退至 1 并发 + 4.5s！
+  // - Hydrogen 复核独立占用 gemini-4-hydrogen 通道，改为后台异步队列并行执行，绝不阻塞下一段 Flash Lite 提取！
   const imageConcurrency = 1;
-  const MIN_DUAL_SLICE_CYCLE_MS = 4500;
+  let rpmThrottled = false;
+  const getMinDualCycleMs = () => (!rpmThrottled && geminiKeyCount.value >= 2 ? 2200 : 4500);
   let cursor = 0;
 
   const worker = async () => {
@@ -1813,7 +1818,9 @@ async function runBatchIndices(
       progressItems.value[myIdx].status = "processing";
       setItemProgressMsg(
         dualVerify.value
-          ? "正在进行双模型交叉核验（慢速稳准模式）并归档 B2..."
+          ? geminiKeyCount.value >= 2
+            ? `正在进行双模型交叉核验（${geminiKeyCount.value} Key 自适应加速）并归档 B2...`
+            : "正在进行双模型交叉核验（稳准模式）并归档 B2..."
           : "正在进行长图 AI 结构识别并归档 B2..."
       );
 
@@ -1825,97 +1832,273 @@ async function runBatchIndices(
         const slices = slicePlan.files;
         if (slices.length <= 1) {
           const targetFile = slices[0] || qItem.file;
-          let res: Awaited<ReturnType<typeof processBatchJobItem>> | null = null;
-          let lastSingleErr: unknown = null;
-          let lastSingleReason = "";
-          const maxSingleAttempts = 3;
+          const useDecoupledSingleHydrogen =
+            dualVerify.value && hydrogenJudge.value && mode.value === "excel" && !forceDemo.value;
 
-          for (let attempt = 1; attempt <= maxSingleAttempts; attempt++) {
-            if (signal.aborted || stopRequested.value) throw new TaskAbortedError();
-            const useDual = dualVerify.value && attempt <= 2;
-            const startedAt = Date.now();
-            if (attempt > 1) {
-              setItemProgressMsg(
-                dualVerify.value && !useDual
-                  ? `持续${lastSingleReason || "模型波动"}，切换单模型+强视觉保底重试 (${attempt}/${maxSingleAttempts})...`
-                  : `${lastSingleReason || "模型波动"}，冷却后自动重试 (${attempt}/${maxSingleAttempts})...`
-              );
-            }
-            try {
-              res = await processBatchJobItem({
-                jobUid,
-                file: targetFile,
-                itemIndex: backendItemIndexMap?.[myIdx] ?? myIdx,
-                mode: mode.value,
-                forceDemo: forceDemo.value,
-                customHint: customHint.value,
-                mergePerImage: mergePerImage.value,
-                modelTier: modelTier.value,
-                pricesOnly: docType.value === "general" ? false : pricesOnly.value,
-                docType: docType.value,
-                dualVerify: useDual,
-                hydrogenJudge: useDual && hydrogenJudge.value,
-                signal,
-              });
-              // 双模型匀速节拍：使用 Web Worker 抗后台降频计时器确保每张请求周期 >= 4.5s
-              if (dualVerify.value && !signal.aborted) {
-                const elapsed = Date.now() - startedAt;
-                if (elapsed < MIN_DUAL_SLICE_CYCLE_MS) {
-                  await workerSleep(MIN_DUAL_SLICE_CYCLE_MS - elapsed, signal);
+          if (useDecoupledSingleHydrogen) {
+            // 单图与长图统一走独立 Hydrogen 45s 裁决管线：先提取再按需独享 45s 裁决，避免单张密表内联超时
+            let singleSliceRes: Record<string, unknown> | null = null;
+            let lastSingleErr: unknown = null;
+            let lastSingleReason = "";
+            const maxSingleAttempts = 3;
+
+            for (let attempt = 1; attempt <= maxSingleAttempts; attempt++) {
+              if (signal.aborted || stopRequested.value) throw new TaskAbortedError();
+              const useDual = attempt <= 2;
+              const startedAt = Date.now();
+              if (attempt > 1) {
+                setItemProgressMsg(
+                  !useDual
+                    ? `持续${lastSingleReason || "模型波动"}，切换单模型+强视觉保底重试 (${attempt}/${maxSingleAttempts})...`
+                    : `${lastSingleReason || "模型波动"}，冷却后自动重试 (${attempt}/${maxSingleAttempts})...`
+                );
+              }
+              try {
+                const res = await extractSlice({
+                  file: targetFile,
+                  sliceIndex: 0,
+                  mode: mode.value,
+                  forceDemo: forceDemo.value,
+                  customHint: customHint.value,
+                  modelTier: modelTier.value,
+                  pricesOnly: docType.value === "general" ? false : pricesOnly.value,
+                  docType: docType.value,
+                  dualVerify: useDual,
+                  hydrogenJudge: false,
+                  signal,
+                });
+                const rawSheetsArr = Array.isArray(res.raw_sheets)
+                  ? (res.raw_sheets as Array<{ warnings?: unknown[] }>)
+                  : [];
+                const unresolvedCnt = rawSheetsArr.reduce(
+                  (acc, sh) => acc + (Array.isArray(sh?.warnings) ? sh.warnings.length : 0),
+                  0
+                );
+                if (useDual && unresolvedCnt > 0 && !signal.aborted) {
+                  setItemProgressMsg(`检出 ${unresolvedCnt} 处分歧，正在调用独立 Hydrogen 旗舰看图复核 (45s 专享)...`);
+                  try {
+                    const judged = await judgeSliceConflicts({
+                      file: targetFile,
+                      rawSheets: rawSheetsArr,
+                      quoteTitle: String(res.quote_title || qItem.file.name || ""),
+                      signal,
+                    });
+                    if (Array.isArray(judged.raw_sheets)) {
+                      res.raw_sheets = judged.raw_sheets;
+                    }
+                    res.hydrogen_fixed_count = judged.fixed_count || 0;
+                    res.hydrogen_status = judged.status || "";
+                    res.hydrogen_detail = judged.detail || "";
+                  } catch (jErr) {
+                    if (isRequestCanceledError(jErr) || signal.aborted || stopRequested.value) {
+                      throw new TaskAbortedError();
+                    }
+                    res.hydrogen_status = "error";
+                  }
                 }
-              }
-              break;
-            } catch (err) {
-              if (isRequestCanceledError(err) || signal.aborted || stopRequested.value) {
-                throw new TaskAbortedError();
-              }
-              if (isNetworkOfflineError(err)) {
-                const ok = await waitForOnlineIfNeeded(myIdx, setItemProgressMsg, signal);
-                if (ok) {
-                  attempt--;
-                  continue;
+                singleSliceRes = res;
+                if (!signal.aborted) {
+                  const elapsed = Date.now() - startedAt;
+                  const minCycle = getMinDualCycleMs();
+                  if (elapsed < minCycle) {
+                    await workerSleep(minCycle - elapsed, signal);
+                  }
                 }
+                break;
+              } catch (err) {
+                if (isRequestCanceledError(err) || signal.aborted || stopRequested.value) {
+                  throw new TaskAbortedError();
+                }
+                if (isNetworkOfflineError(err)) {
+                  const ok = await waitForOnlineIfNeeded(myIdx, setItemProgressMsg, signal);
+                  if (ok) {
+                    attempt--;
+                    continue;
+                  }
+                }
+                if (isRateLimitRpmError(err)) {
+                  rpmThrottled = true;
+                }
+                lastSingleErr = err;
+                lastSingleReason = summarizeFluctuationReason(err);
+                if (isFatalNonRetryableError(err) || attempt >= maxSingleAttempts) {
+                  throw err;
+                }
+                const waitMs = isRateLimitRpmError(err)
+                  ? [0, 10000, 20000][attempt] || 20000
+                  : [0, 2500, 5000][attempt] || 5000;
+                setItemProgressMsg(
+                  `${lastSingleReason}，冷却 ${Math.round(waitMs / 1000)} 秒后自动重试 (${attempt + 1}/${maxSingleAttempts})...`
+                );
+                await workerSleep(waitMs, signal);
               }
-              lastSingleErr = err;
-              lastSingleReason = summarizeFluctuationReason(err);
-              if (isFatalNonRetryableError(err) || attempt >= maxSingleAttempts) {
-                throw err;
-              }
-              const waitMs = isRateLimitRpmError(err)
-                ? [0, 10000, 20000][attempt] || 20000
-                : [0, 2500, 5000][attempt] || 5000;
-              setItemProgressMsg(
-                `${lastSingleReason}，冷却 ${Math.round(waitMs / 1000)} 秒后自动重试 (${attempt + 1}/${maxSingleAttempts})...`
-              );
-              await workerSleep(waitMs, signal);
             }
-          }
-          if (!res) {
-            throw lastSingleErr instanceof Error ? lastSingleErr : new Error("图片提取失败");
-          }
+            if (!singleSliceRes) {
+              throw lastSingleErr instanceof Error ? lastSingleErr : new Error("图片提取失败");
+            }
 
-          collected[myIdx] = res.quotation;
-          if (res.quotation.suggest_split_sheets && snapshot.length === 1) {
-            mergePerImage.value = false;
-          }
-          if (!res.quotation.is_demo) {
-            geminiConfigured.value = true;
-            activeModel.value = res.quotation.engine;
-          }
-          quotaRemaining.value = res.quota.remaining;
-          quotaLimit.value = res.quota.daily_limit;
-          quotaUsed.value = res.quota.used_count;
-          quotaUnlimited.value = Boolean(res.quota.unlimited || res.quota.daily_limit <= 0);
+            setItemProgressMsg("正在校验合并并归档至对象存储...");
+            let committed: Awaited<ReturnType<typeof commitSlicedQuotation>> | null = null;
+            for (let cAttempt = 1; cAttempt <= 3; cAttempt++) {
+              try {
+                committed = await commitSlicedQuotation({
+                  jobUid,
+                  itemIndex: backendItemIndexMap?.[myIdx] ?? myIdx,
+                  sourceFilename: qItem.file.name,
+                  fileSizeBytes: qItem.file.size,
+                  mode: mode.value,
+                  mergePerImage: mergePerImage.value,
+                  docType: docType.value,
+                  sliceResults: [singleSliceRes],
+                  signal,
+                });
+                break;
+              } catch (err) {
+                if (isRequestCanceledError(err) || signal.aborted || stopRequested.value) {
+                  throw new TaskAbortedError();
+                }
+                if (isNetworkOfflineError(err)) {
+                  const ok = await waitForOnlineIfNeeded(myIdx, setItemProgressMsg, signal);
+                  if (ok) {
+                    cAttempt--;
+                    continue;
+                  }
+                }
+                if (cAttempt >= 3) throw err;
+                await workerSleep(2000 * cAttempt, signal);
+              }
+            }
+            if (!committed?.quotation) {
+              throw new Error("表格归档失败");
+            }
 
-          progressItems.value[myIdx].status = "completed";
-          progressItems.value[myIdx].quoteTitle = res.quotation.quote_title;
-          progressItems.value[myIdx].message = `识别完成 (${res.quotation.merged_sheet.rows.length} 行 · 已存对象存储)`;
-          if (activeCheckpointRef?.sliceProgress) {
-            delete activeCheckpointRef.sliceProgress[myIdx];
+            collected[myIdx] = committed.quotation;
+            if (committed.quotation.suggest_split_sheets && snapshot.length === 1) {
+              mergePerImage.value = false;
+            }
+            if (!committed.quotation.is_demo) {
+              geminiConfigured.value = true;
+              activeModel.value = committed.quotation.engine;
+            }
+            if (committed.quota) {
+              quotaRemaining.value = committed.quota.remaining;
+              quotaLimit.value = committed.quota.daily_limit;
+              quotaUsed.value = committed.quota.used_count;
+              quotaUnlimited.value = Boolean(committed.quota.unlimited || committed.quota.daily_limit <= 0);
+              if (typeof committed.quota.gemini_key_count === "number" && committed.quota.gemini_key_count >= 1) {
+                geminiKeyCount.value = committed.quota.gemini_key_count;
+              }
+            }
+            const warnCnt = committed.quotation.merged_sheet.warnings?.length || 0;
+            progressItems.value[myIdx].status = "completed";
+            progressItems.value[myIdx].quoteTitle = committed.quotation.quote_title;
+            progressItems.value[myIdx].message =
+              warnCnt > 0
+                ? `识别完成 (${committed.quotation.merged_sheet.rows.length} 行 · ${warnCnt} 处标黄核验)`
+                : `识别完成 (${committed.quotation.merged_sheet.rows.length} 行 · 已存对象存储)`;
+            if (activeCheckpointRef?.sliceProgress) {
+              delete activeCheckpointRef.sliceProgress[myIdx];
+            }
+            await persistActiveCheckpoint();
+          } else {
+            let res: Awaited<ReturnType<typeof processBatchJobItem>> | null = null;
+            let lastSingleErr: unknown = null;
+            let lastSingleReason = "";
+            const maxSingleAttempts = 3;
+
+            for (let attempt = 1; attempt <= maxSingleAttempts; attempt++) {
+              if (signal.aborted || stopRequested.value) throw new TaskAbortedError();
+              const useDual = dualVerify.value && attempt <= 2;
+              const startedAt = Date.now();
+              if (attempt > 1) {
+                setItemProgressMsg(
+                  dualVerify.value && !useDual
+                    ? `持续${lastSingleReason || "模型波动"}，切换单模型+强视觉保底重试 (${attempt}/${maxSingleAttempts})...`
+                    : `${lastSingleReason || "模型波动"}，冷却后自动重试 (${attempt}/${maxSingleAttempts})...`
+                );
+              }
+              try {
+                res = await processBatchJobItem({
+                  jobUid,
+                  file: targetFile,
+                  itemIndex: backendItemIndexMap?.[myIdx] ?? myIdx,
+                  mode: mode.value,
+                  forceDemo: forceDemo.value,
+                  customHint: customHint.value,
+                  mergePerImage: mergePerImage.value,
+                  modelTier: modelTier.value,
+                  pricesOnly: docType.value === "general" ? false : pricesOnly.value,
+                  docType: docType.value,
+                  dualVerify: useDual,
+                  hydrogenJudge: false,
+                  signal,
+                });
+                if (dualVerify.value && !signal.aborted) {
+                  const elapsed = Date.now() - startedAt;
+                  const minCycle = getMinDualCycleMs();
+                  if (elapsed < minCycle) {
+                    await workerSleep(minCycle - elapsed, signal);
+                  }
+                }
+                break;
+              } catch (err) {
+                if (isRequestCanceledError(err) || signal.aborted || stopRequested.value) {
+                  throw new TaskAbortedError();
+                }
+                if (isNetworkOfflineError(err)) {
+                  const ok = await waitForOnlineIfNeeded(myIdx, setItemProgressMsg, signal);
+                  if (ok) {
+                    attempt--;
+                    continue;
+                  }
+                }
+                if (isRateLimitRpmError(err)) {
+                  rpmThrottled = true;
+                }
+                lastSingleErr = err;
+                lastSingleReason = summarizeFluctuationReason(err);
+                if (isFatalNonRetryableError(err) || attempt >= maxSingleAttempts) {
+                  throw err;
+                }
+                const waitMs = isRateLimitRpmError(err)
+                  ? [0, 10000, 20000][attempt] || 20000
+                  : [0, 2500, 5000][attempt] || 5000;
+                setItemProgressMsg(
+                  `${lastSingleReason}，冷却 ${Math.round(waitMs / 1000)} 秒后自动重试 (${attempt + 1}/${maxSingleAttempts})...`
+                );
+                await workerSleep(waitMs, signal);
+              }
+            }
+            if (!res) {
+              throw lastSingleErr instanceof Error ? lastSingleErr : new Error("图片提取失败");
+            }
+
+            collected[myIdx] = res.quotation;
+            if (res.quotation.suggest_split_sheets && snapshot.length === 1) {
+              mergePerImage.value = false;
+            }
+            if (!res.quotation.is_demo) {
+              geminiConfigured.value = true;
+              activeModel.value = res.quotation.engine;
+            }
+            quotaRemaining.value = res.quota.remaining;
+            quotaLimit.value = res.quota.daily_limit;
+            quotaUsed.value = res.quota.used_count;
+            quotaUnlimited.value = Boolean(res.quota.unlimited || res.quota.daily_limit <= 0);
+            if (typeof res.quota.gemini_key_count === "number" && res.quota.gemini_key_count >= 1) {
+              geminiKeyCount.value = res.quota.gemini_key_count;
+            }
+
+            progressItems.value[myIdx].status = "completed";
+            progressItems.value[myIdx].quoteTitle = res.quotation.quote_title;
+            progressItems.value[myIdx].message = `识别完成 (${res.quotation.merged_sheet.rows.length} 行 · 已存对象存储)`;
+            if (activeCheckpointRef?.sliceProgress) {
+              delete activeCheckpointRef.sliceProgress[myIdx];
+            }
+            await persistActiveCheckpoint();
           }
-          await persistActiveCheckpoint();
         } else {
-          // 超长报价单 1250px 智能找缝切片 + 切片级 IndexedDB 断点复用（中断重开后跳过已识别段！）
+          // 超长报价单 1250px 智能找缝切片 + 切片级 IndexedDB 断点复用 + Hydrogen 后台独立流水线并行复核
           const seamTag = slicePlan.seamMode === "smart_seam" ? "智能找缝" : "重叠防漏";
           const anchorTag = slicePlan.hasHeaderAnchor ? "·列头锚定" : "";
           const sliceResults: Array<Record<string, unknown> | null> = new Array(slices.length).fill(null);
@@ -1950,6 +2133,20 @@ async function runBatchIndices(
             await persistActiveCheckpoint();
           };
 
+          // 独立 Hydrogen 异步串行流水线：占独立 gemini-4-hydrogen RPM 通道，绝不阻塞下一段 Flash Lite 切片提取
+          let judgeChain: Promise<void> = Promise.resolve();
+          let judgeTotalCount = 0;
+          let judgeDoneCount = 0;
+          const formatSliceProgressMsg = (extraNote = "") => {
+            const paceTag = dualVerify.value
+              ? !rpmThrottled && geminiKeyCount.value >= 2
+                ? "双Key加速核验"
+                : "匀速核验"
+              : "提取进度";
+            const judgeTag = judgeTotalCount > 0 ? ` · 后台Hydrogen(${judgeDoneCount}/${judgeTotalCount})` : "";
+            return `${seamTag}分 ${slices.length} 段${anchorTag}，${paceTag} (${completedSlices}/${slices.length})${judgeTag}${extraNote}...`;
+          };
+
           const runOneSlice = async (sIdx: number, hintStr: string): Promise<Record<string, unknown>> => {
             let lastSliceErr: unknown = null;
             let lastSliceReason = "";
@@ -1961,9 +2158,7 @@ async function runBatchIndices(
               const useDualForSlice = dualVerify.value && attempt <= 2;
               const sliceStart = Date.now();
               if (attempt === 1) {
-                setItemProgressMsg(
-                  `${seamTag}分 ${slices.length} 段${anchorTag}，${dualVerify.value ? "匀速核验" : "提取进度"} (${completedSlices}/${slices.length})...`
-                );
+                setItemProgressMsg(formatSliceProgressMsg());
               } else if (dualVerify.value && !useDualForSlice) {
                 setItemProgressMsg(
                   `第 ${sIdx + 1}/${slices.length} 段${lastSliceReason || "持续波动"}，切换单模型+强视觉保底重试 (${attempt}/${maxAttempts})...`
@@ -1984,7 +2179,7 @@ async function runBatchIndices(
                   pricesOnly: docType.value === "general" ? false : pricesOnly.value,
                   docType: docType.value,
                   dualVerify: useDualForSlice,
-                  // 多段切片改为紧随其后的独立 /api/judge-conflicts 调用，让 Hydrogen 独享 45s 超时预算不与 Flash Lite 抢时间
+                  // 多段切片走后台独立 /api/judge-conflicts 流水线，独享 45s 超时预算且不阻塞下一段提取
                   hydrogenJudge: false,
                   signal,
                 });
@@ -1996,42 +2191,54 @@ async function runBatchIndices(
                   (acc, sh) => acc + (Array.isArray(sh?.warnings) ? sh.warnings.length : 0),
                   0
                 );
-                if (!isEmptyFooterSlice && useDualForSlice && hydrogenJudge.value && unresolvedCnt > 0 && !signal.aborted) {
-                  setItemProgressMsg(
-                    `第 ${sIdx + 1}/${slices.length} 段检出 ${unresolvedCnt} 处分歧，正在调用 Hydrogen 旗舰看图复核...`
-                  );
-                  try {
-                    const judged = await judgeSliceConflicts({
-                      file: slices[sIdx],
-                      rawSheets: rawSheetsArr,
-                      quoteTitle: String(res.quote_title || qItem.file.name || ""),
-                      signal,
-                    });
-                    if (Array.isArray(judged.raw_sheets)) {
-                      res.raw_sheets = judged.raw_sheets;
-                    }
-                    res.hydrogen_fixed_count = judged.fixed_count || 0;
-                    res.hydrogen_status = judged.status || "";
-                    res.hydrogen_detail = judged.detail || "";
-                  } catch (jErr) {
-                    if (isRequestCanceledError(jErr) || signal.aborted || stopRequested.value) {
-                      throw new TaskAbortedError();
-                    }
-                    res.hydrogen_status = "error";
-                  }
-                }
                 completedSlices++;
+                await saveSliceResultToCheckpoint(sIdx, res, hintStr);
+
+                if (!isEmptyFooterSlice && useDualForSlice && hydrogenJudge.value && unresolvedCnt > 0 && !signal.aborted) {
+                  judgeTotalCount++;
+                  const runJudgeTask = async () => {
+                    if (imageAborted || signal.aborted || stopRequested.value) return;
+                    try {
+                      const judged = await judgeSliceConflicts({
+                        file: slices[sIdx],
+                        rawSheets: rawSheetsArr,
+                        quoteTitle: String(res.quote_title || qItem.file.name || ""),
+                        signal,
+                      });
+                      if (Array.isArray(judged.raw_sheets)) {
+                        res.raw_sheets = judged.raw_sheets;
+                      }
+                      res.hydrogen_fixed_count = judged.fixed_count || 0;
+                      res.hydrogen_status = judged.status || "";
+                      res.hydrogen_detail = judged.detail || "";
+                      await saveSliceResultToCheckpoint(sIdx, res, hintStr);
+                    } catch (jErr) {
+                      if (isRequestCanceledError(jErr) || signal.aborted || stopRequested.value) {
+                        throw new TaskAbortedError();
+                      }
+                      res.hydrogen_status = "error";
+                    } finally {
+                      judgeDoneCount++;
+                      if (!imageAborted && !signal.aborted && !stopRequested.value) {
+                        setItemProgressMsg(formatSliceProgressMsg());
+                      }
+                    }
+                  };
+                  judgeChain = judgeChain.then(runJudgeTask);
+                }
+
                 setItemProgressMsg(
                   isEmptyFooterSlice
                     ? `第 ${sIdx + 1}/${slices.length} 段确认无表格行（页脚已跳过，进度 ${completedSlices}/${slices.length}）...`
-                    : `${seamTag}分 ${slices.length} 段${anchorTag}，${dualVerify.value ? "匀速核验" : "提取进度"} (${completedSlices}/${slices.length})...`
+                    : formatSliceProgressMsg()
                 );
-                await saveSliceResultToCheckpoint(sIdx, res, hintStr);
-                // 双模型匀速节拍保护：用 Web Worker 抗降频计时器补足 4.5s 周期
+
+                // 自适应双核节拍保护：2 Key 默认 2.2s，单 Key 或 429 降速后 4.5s
                 if (dualVerify.value && completedSlices < slices.length && !signal.aborted) {
                   const elapsed = Date.now() - sliceStart;
-                  if (elapsed < MIN_DUAL_SLICE_CYCLE_MS) {
-                    await workerSleep(MIN_DUAL_SLICE_CYCLE_MS - elapsed, signal);
+                  const minCycle = getMinDualCycleMs();
+                  if (elapsed < minCycle) {
+                    await workerSleep(minCycle - elapsed, signal);
                   }
                 }
                 return res;
@@ -2045,6 +2252,9 @@ async function runBatchIndices(
                     attempt--;
                     continue;
                   }
+                }
+                if (isRateLimitRpmError(err)) {
+                  rpmThrottled = true;
                 }
                 lastSliceErr = err;
                 lastSliceReason = summarizeFluctuationReason(err);
@@ -2101,16 +2311,22 @@ async function runBatchIndices(
             }
           }
 
-          // 2. 第 2..N 段：仅跑尚未缓存的切片，双模型严格单段串行匀速，单模型 2 并发+600ms 间隔
+          // 2. 第 2..N 段：双 Key 自适应 2 并发（遇 429 自动退回单并发），单模型 2 并发+600ms 间隔
           const remainingSliceIndices: number[] = [];
           for (let s = 1; s < slices.length; s++) {
             if (!sliceResults[s]) remainingSliceIndices.push(s);
           }
 
-          const sliceConcurrency = dualVerify.value ? 1 : Math.min(2, Math.max(1, remainingSliceIndices.length));
+          const sliceConcurrency = dualVerify.value
+            ? !rpmThrottled && geminiKeyCount.value >= 2
+              ? Math.min(2, Math.max(1, remainingSliceIndices.length))
+              : 1
+            : Math.min(2, Math.max(1, remainingSliceIndices.length));
           let sliceCursor = 0;
-          const sliceWorker = async () => {
+          const sliceWorker = async (workerIdx: number) => {
             while (sliceCursor < remainingSliceIndices.length && !imageAborted && !signal.aborted && !stopRequested.value) {
+              // 熔断降速：若运行中触发过 RPM 429，副 Worker 立即退出让主 Worker 串行稳跑
+              if (workerIdx > 0 && dualVerify.value && rpmThrottled) break;
               const curS = remainingSliceIndices[sliceCursor++];
               sliceResults[curS] = await runOneSlice(curS, inheritedHeaderHint);
               if (!dualVerify.value && sliceCursor < remainingSliceIndices.length && !imageAborted && !signal.aborted) {
@@ -2119,8 +2335,14 @@ async function runBatchIndices(
             }
           };
           if (remainingSliceIndices.length > 0) {
-            await Promise.all(Array.from({ length: sliceConcurrency }, () => sliceWorker()));
+            await Promise.all(Array.from({ length: sliceConcurrency }, (_, wIdx) => sliceWorker(wIdx)));
           }
+          if (judgeTotalCount > judgeDoneCount && !signal.aborted && !stopRequested.value) {
+            setItemProgressMsg(
+              `全部 ${slices.length} 段提取完成，等待后台 Hydrogen 旗舰复核收尾 (${judgeDoneCount}/${judgeTotalCount})...`
+            );
+          }
+          await judgeChain;
           if (signal.aborted || stopRequested.value) {
             throw new TaskAbortedError();
           }
@@ -2172,6 +2394,9 @@ async function runBatchIndices(
             quotaLimit.value = committed.quota.daily_limit;
             quotaUsed.value = committed.quota.used_count;
             quotaUnlimited.value = Boolean(committed.quota.unlimited || committed.quota.daily_limit <= 0);
+            if (typeof committed.quota.gemini_key_count === "number" && committed.quota.gemini_key_count >= 1) {
+              geminiKeyCount.value = committed.quota.gemini_key_count;
+            }
           }
           const warnCnt = committed.quotation.merged_sheet.warnings?.length || 0;
           progressItems.value[myIdx].status = "completed";
@@ -2647,6 +2872,152 @@ async function handleRerunFromEditor(quoteIdx: number) {
     return;
   }
   await rerunSingleImage({ itemIndex: itemIdx, quoteIdx });
+}
+
+async function handleRejudgeWarningsFromEditor(quoteIdx: number, subSheetIdx?: number) {
+  if (extracting.value || rejudgingQuoteIdx.value !== null) return;
+  const q = quotations.value[quoteIdx];
+  if (!q) return;
+  const isSplit = (!mergePerImage.value || Boolean(q.suggest_split_sheets)) && (q.raw_sheets?.length || 0) > 1;
+  const targetSheet = isSplit ? q.raw_sheets?.[subSheetIdx ?? 0] || q.merged_sheet : q.merged_sheet;
+  const warnings = targetSheet?.warnings || [];
+  if (warnings.length === 0) {
+    ElMessage.info("当前表格已全部校验通过，无需补核");
+    return;
+  }
+
+  const itemIdx = resolveQuotationToSourceIndex(quoteIdx);
+  if (itemIdx < 0) {
+    ElMessage.warning("本地未找到该图的原图缓存（仅保留最近 1 批），无法调用 Hydrogen 看图补核");
+    return;
+  }
+
+  const cachedBatch = latestLocalImageBatch.value;
+  let targetFile: File | null = null;
+  if (
+    lastBatchSnapshot.value.length > 0 &&
+    lastBatchSnapshot.value[itemIdx] &&
+    (!cachedBatch || !lastBatchJobUid.value || lastBatchJobUid.value === cachedBatch.jobUid)
+  ) {
+    targetFile = lastBatchSnapshot.value[itemIdx].file;
+  } else if (cachedBatch && cachedBatch.files[itemIdx]) {
+    targetFile = checkpointEntryToFile(cachedBatch.files[itemIdx]);
+  }
+  if (!targetFile) {
+    ElMessage.warning("本地未找到该图的原图缓存，请重新上传原图");
+    return;
+  }
+
+  rejudgingQuoteIdx.value = quoteIdx;
+  try {
+    const slicePlan = await splitLongImageSmart(targetFile);
+    const slices = slicePlan.files;
+    const nextQuotations: QuotationGroup[] = JSON.parse(JSON.stringify(quotations.value));
+    const nextQ = nextQuotations[quoteIdx];
+    const nextSheet = isSplit
+      ? nextQ.raw_sheets?.[subSheetIdx ?? 0] || nextQ.merged_sheet
+      : nextQ.merged_sheet;
+
+    let totalFixed = 0;
+    let lastStatus = "";
+    let lastDetail = "";
+
+    if (slices.length <= 1) {
+      const judged = await judgeSliceConflicts({
+        file: slices[0] || targetFile,
+        rawSheets: [nextSheet],
+        quoteTitle: nextQ.quote_title || targetFile.name,
+      });
+      if (Array.isArray(judged.raw_sheets) && judged.raw_sheets[0]) {
+        const updated = judged.raw_sheets[0] as typeof nextSheet;
+        nextSheet.rows = updated.rows || nextSheet.rows;
+        nextSheet.warnings = updated.warnings || [];
+      }
+      totalFixed += judged.fixed_count || 0;
+      lastStatus = judged.status || "";
+      lastDetail = judged.detail || "";
+    } else {
+      // 长图精准路由：优先用后端返回的 slice_row_ranges 定位标黄行所属切片，无该字段的历史表按比例回退
+      const totalRows = Math.max(1, nextSheet.rows?.length || 1);
+      const ranges =
+        !isSplit && Array.isArray(nextQ.slice_row_ranges) && nextQ.slice_row_ranges.length > 0
+          ? nextQ.slice_row_ranges
+          : slices.map((_, idx) => ({
+              slice_index: idx,
+              start_row: Math.floor((idx * totalRows) / slices.length),
+              end_row: Math.ceil(((idx + 1) * totalRows) / slices.length),
+            }));
+
+      const warnsBySlice = new Map<number, typeof warnings>();
+      for (const w of nextSheet.warnings || []) {
+        let matchedIdx = ranges.find((r) => w.row >= r.start_row && w.row < r.end_row)?.slice_index;
+        if (matchedIdx === undefined) {
+          matchedIdx = Math.min(slices.length - 1, Math.max(0, Math.floor((w.row / totalRows) * slices.length)));
+        }
+        const safeIdx = Math.min(slices.length - 1, Math.max(0, matchedIdx));
+        const list = warnsBySlice.get(safeIdx) || [];
+        list.push(w);
+        warnsBySlice.set(safeIdx, list);
+      }
+
+      for (const [sIdx, sWarns] of warnsBySlice.entries()) {
+        const sliceFile = slices[sIdx];
+        if (!sliceFile || sWarns.length === 0) continue;
+        const minR = Math.max(0, Math.min(...sWarns.map((w) => w.row)) - 2);
+        const maxR = Math.min((nextSheet.rows?.length || 1) - 1, Math.max(...sWarns.map((w) => w.row)) + 2);
+        const miniSheet = {
+          name: nextSheet.name,
+          headers: nextSheet.headers,
+          col_types: nextSheet.col_types,
+          rows: nextSheet.rows.slice(minR, maxR + 1).map((r) => [...r]),
+          warnings: sWarns.map((w) => ({ row: w.row - minR, col: w.col, reason: w.reason })),
+        };
+        const judged = await judgeSliceConflicts({
+          file: sliceFile,
+          rawSheets: [miniSheet],
+          quoteTitle: `${nextQ.quote_title || targetFile.name}#S${sIdx + 1}`,
+        });
+        lastStatus = judged.status || lastStatus;
+        lastDetail = judged.detail || lastDetail;
+        if (Array.isArray(judged.raw_sheets) && judged.raw_sheets[0]) {
+          const updated = judged.raw_sheets[0] as { rows?: string[][]; warnings?: Array<{ row: number; col: number; reason: string }> };
+          const remMiniWarnKeys = new Set((updated.warnings || []).map((w) => `${w.row}:${w.col}`));
+          for (const origW of sWarns) {
+            const relR = origW.row - minR;
+            const key = `${relR}:${origW.col}`;
+            if (!remMiniWarnKeys.has(key) && updated.rows?.[relR]?.[origW.col] !== undefined) {
+              nextSheet.rows[origW.row][origW.col] = updated.rows[relR][origW.col];
+              nextSheet.warnings = nextSheet.warnings.filter(
+                (w) => !(w.row === origW.row && w.col === origW.col)
+              );
+              totalFixed++;
+            }
+          }
+        }
+      }
+    }
+
+    if (totalFixed > 0) {
+      const remCnt = nextSheet.warnings?.length || 0;
+      nextQ.notice = `${(nextQ.notice || "").replace(/\s*·\s*Hydrogen\s*定向补核修正\s*\d+\s*处/g, "")} · Hydrogen 定向补核修正 ${totalFixed} 处`;
+      quotations.value = nextQuotations;
+      ElMessage.success(
+        remCnt > 0
+          ? `Hydrogen 定向补核修正 ${totalFixed} 处，尚余 ${remCnt} 处待人工确认`
+          : `Hydrogen 定向补核修正 ${totalFixed} 处，当前表格已全部校验通过！`
+      );
+    } else if (lastStatus === "rpd_exhausted") {
+      ElMessage.warning("Hydrogen 今日免费额度已用完，请直接结合上方巡检条手动确认标黄格");
+    } else if (lastStatus === "timeout" || lastStatus === "error") {
+      ElMessage.warning(`Hydrogen 通道暂忙（${lastDetail || lastStatus}），可稍后再点补核或手动确认`);
+    } else {
+      ElMessage.info("Hydrogen 已完成看图复核，当前标黄格原图仍存歧义，已保持原状供人工确认");
+    }
+  } catch (err) {
+    ElMessage.error(`补核标黄格失败：${extractApiError(err)}`);
+  } finally {
+    rejudgingQuoteIdx.value = null;
+  }
 }
 
 async function rerunSingleImage(params: { itemIndex: number; quoteIdx?: number }) {
@@ -3134,6 +3505,9 @@ async function loadWorkspaceBootstrap() {
     quotaLimit.value = quota.daily_limit;
     quotaUsed.value = quota.used_count;
     quotaUnlimited.value = Boolean(quota.unlimited || quota.daily_limit <= 0);
+    if (typeof quota.gemini_key_count === "number" && quota.gemini_key_count >= 1) {
+      geminiKeyCount.value = quota.gemini_key_count;
+    }
     if (typeof quota.model_dict_count === "number") {
       modelDictCount.value = quota.model_dict_count;
     }

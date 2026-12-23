@@ -38,6 +38,7 @@ export interface QuotationGroup {
   notice: string;
   detected_doc_type?: "quotation" | "general";
   suggest_split_sheets?: boolean;
+  slice_row_ranges?: Array<{ slice_index: number; start_row: number; end_row: number }>;
   merged_sheet: ExtractedSheet;
   raw_sheets: ExtractedSheet[];
   plain_text?: string;

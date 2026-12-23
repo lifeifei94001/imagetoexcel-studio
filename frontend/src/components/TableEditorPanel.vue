@@ -29,12 +29,24 @@
 
       <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
         <el-button
+          v-if="canRerunActive && (activeSheet?.warnings.length ?? 0) > 0"
+          type="primary"
+          plain
+          size="small"
+          :loading="isRejudgingActive"
+          :disabled="Boolean(extracting) || (rejudgingQuoteIdx !== null && rejudgingQuoteIdx !== undefined && !isRejudgingActive)"
+          title="仅针对当前表的残余标黄格调用 Hydrogen 旗舰看图补核（约 5–15 秒，不重跑整张图）"
+          @click="$emit('rejudge-warnings', activeQuoteIdx, activeSubSheetIdx)"
+        >
+          {{ isRejudgingActive ? "正在补核标黄..." : `仅补核标黄 (${activeSheet?.warnings.length})` }}
+        </el-button>
+        <el-button
           v-if="canRerunActive"
           type="warning"
           plain
           size="small"
           :loading="isRerunningActive"
-          :disabled="Boolean(extracting) && !isRerunningActive"
+          :disabled="(Boolean(extracting) && !isRerunningActive) || isRejudgingActive"
           title="使用当前工作台参数重新识别这张原图（自动应用最新机型字典），完成后原位替换当前表格并刷新云端 .zip"
           @click="$emit('rerun-quotation', activeQuoteIdx)"
         >
@@ -233,6 +245,52 @@
       </div>
     </div>
 
+    <!-- 标黄格一键巡检条：支持上/下一个定位 + 双模型候选一键采信 + 左侧原图联动滚动 -->
+    <div v-if="sortedWarnings.length > 0 && currentWarn" class="warning-inspector-bar">
+      <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; flex: 1">
+        <span class="gem-pill pill-gold num-tabular" style="flex-shrink: 0">
+          标黄巡检 {{ activeWarnIdx + 1 }} / {{ sortedWarnings.length }}
+        </span>
+        <span style="font-weight: 700; font-size: 13px; color: var(--glass-text); flex-shrink: 0">
+          第 {{ currentWarn.row + 1 }} 行 · 「{{ activeSheet?.headers?.[currentWarn.col] || `列${currentWarn.col + 1}` }}」
+        </span>
+        <span
+          class="glass-muted"
+          style="font-size: 12.5px; line-height: 1.45; word-break: break-word"
+        >
+          {{ currentWarn.reason }}
+        </span>
+      </div>
+
+      <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex-shrink: 0">
+        <el-button
+          v-for="cand in currentWarnCandidates"
+          :key="`${cand.label}-${cand.value}`"
+          size="small"
+          type="success"
+          plain
+          :title="`一键采信 ${cand.label} 识别值：${cand.value}`"
+          @click="applyCandidateToCurrentWarning(cand.value)"
+        >
+          采信 {{ cand.label }}: {{ cand.value.length > 18 ? `${cand.value.slice(0, 18)}…` : cand.value }}
+        </el-button>
+        <el-button
+          size="small"
+          plain
+          title="保持当前单元格内容不变并消除此标黄提示"
+          @click="dismissCurrentWarning"
+        >
+          确认无误(消标黄)
+        </el-button>
+        <el-button size="small" :disabled="sortedWarnings.length <= 1" @click="jumpPrevWarning">
+          ↑ 上一个
+        </el-button>
+        <el-button size="small" type="warning" plain @click="jumpNextWarning">
+          {{ sortedWarnings.length <= 1 ? "定位此格" : "↓ 下一个" }}
+        </el-button>
+      </div>
+    </div>
+
     <!-- 分栏对照主区域：左原图（支持最高 300% 放大看长报价单）+ 右可编辑表格 -->
     <div :class="showPreview ? 'editor-split' : ''" style="gap: 18px">
       <div v-if="showPreview" class="glass image-preview-pane">
@@ -271,7 +329,7 @@
           </div>
         </div>
 
-        <div class="image-stage">
+        <div ref="imageStageRef" class="image-stage">
           <img
             v-if="currentPreviewUrl"
             :src="currentPreviewUrl"
@@ -313,7 +371,7 @@
           >{{ activeQuotation.plain_text }}</pre>
         </div>
 
-        <div v-if="activeSheet" class="spreadsheet-wrap">
+        <div v-if="activeSheet" ref="spreadsheetWrapRef" class="spreadsheet-wrap">
           <table class="sheet-table">
             <thead>
               <tr>
@@ -373,12 +431,17 @@
                 <td
                   v-for="(cell, cIdx) in row"
                   :key="`c-${rIdx}-${cIdx}`"
-                  :class="{ 'cell-warning': Boolean(getWarning(rIdx, cIdx)) }"
+                  :data-cell-key="`${rIdx}-${cIdx}`"
+                  :class="{
+                    'cell-warning': Boolean(getWarning(rIdx, cIdx)),
+                    'cell-warning-active': isCurrentFocusedWarning(rIdx, cIdx),
+                  }"
                   :title="
                     isSectionHeaderRow(rIdx)
                       ? '区块小表头行（导出将自动标绿加粗）'
                       : getWarning(rIdx, cIdx) || '点击可直接修改单元格'
                   "
+                  @click="onCellClick(rIdx, cIdx)"
                 >
                   <input
                     :value="cell"
@@ -418,13 +481,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 import SpotlightCard from "./SpotlightCard.vue";
 import {
   downloadExportedTables,
   extractApiError,
   upsertModelDict,
+  type CellWarning,
   type ColumnSemanticType,
   type ExtractedSheet,
   type QuotationGroup,
@@ -437,6 +501,7 @@ const props = defineProps<{
   mode: "excel" | "text";
   canRerunMap?: Record<number, boolean>;
   rerunningQuoteIdx?: number | null;
+  rejudgingQuoteIdx?: number | null;
   extracting?: boolean;
 }>();
 
@@ -446,6 +511,7 @@ const emit = defineEmits<{
   (e: "clear-draft"): void;
   (e: "dict-updated", total: number): void;
   (e: "rerun-quotation", quoteIdx: number): void;
+  (e: "rejudge-warnings", quoteIdx: number, subSheetIdx: number): void;
 }>();
 
 const activeQuoteIdx = ref(0);
@@ -456,6 +522,9 @@ const exportingKey = ref<"" | "current_xlsx" | "batch_zip" | "all_in_one_xlsx" |
 const importingDict = ref(false);
 const importProgressText = ref("");
 const dirtyLearnRows = new Set<string>();
+const activeWarnIdx = ref(0);
+const imageStageRef = ref<HTMLElement | null>(null);
+const spreadsheetWrapRef = ref<HTMLElement | null>(null);
 
 watch(
   () => props.quotations.length,
@@ -505,6 +574,144 @@ const currentPreviewUrl = computed(() => {
 
 const canRerunActive = computed(() => Boolean(props.canRerunMap?.[activeQuoteIdx.value]));
 const isRerunningActive = computed(() => props.rerunningQuoteIdx === activeQuoteIdx.value);
+const isRejudgingActive = computed(() => props.rejudgingQuoteIdx === activeQuoteIdx.value);
+
+const sortedWarnings = computed<CellWarning[]>(() => {
+  const list = activeSheet.value?.warnings || [];
+  return [...list].sort((a, b) => a.row - b.row || a.col - b.col);
+});
+
+watch(
+  () => [activeQuoteIdx.value, activeSubSheetIdx.value],
+  () => {
+    activeWarnIdx.value = 0;
+  }
+);
+
+watch(
+  () => sortedWarnings.value.length,
+  (len) => {
+    if (len <= 0) {
+      activeWarnIdx.value = 0;
+    } else if (activeWarnIdx.value >= len) {
+      activeWarnIdx.value = len - 1;
+    }
+  }
+);
+
+const currentWarn = computed<CellWarning | null>(() => sortedWarnings.value[activeWarnIdx.value] || null);
+
+function shortenModelTag(rawName: string): string {
+  const s = rawName.trim();
+  if (/3\.5-flash-lite/i.test(s)) return "3.5-lite";
+  if (/3\.1-flash-lite/i.test(s)) return "3.1-lite";
+  if (/2\.5-flash/i.test(s)) return "2.5-flash";
+  if (/hydrogen/i.test(s)) return "Hydrogen";
+  return s.length > 12 ? s.slice(0, 12) : s;
+}
+
+function parseWarningCandidates(reason: string): Array<{ label: string; value: string }> {
+  const txt = String(reason || "");
+  const m = txt.match(/双模型.+?分歧[（(]([^:：]+):\s*(.+?)\s*\/\s*([^:：]+):\s*(.+?)[）)]/);
+  if (!m) return [];
+  const rawPairs = [
+    { label: shortenModelTag(m[1]), value: m[2].trim() },
+    { label: shortenModelTag(m[3]), value: m[4].trim() },
+  ];
+  const out: Array<{ label: string; value: string }> = [];
+  const seen = new Set<string>();
+  for (const p of rawPairs) {
+    if (!p.value || p.value === "空" || p.value === "(empty)") continue;
+    if (seen.has(p.value)) continue;
+    seen.add(p.value);
+    out.push(p);
+  }
+  return out;
+}
+
+const currentWarnCandidates = computed(() =>
+  currentWarn.value ? parseWarningCandidates(currentWarn.value.reason) : []
+);
+
+function isCurrentFocusedWarning(rIdx: number, cIdx: number): boolean {
+  const w = currentWarn.value;
+  return Boolean(w && w.row === rIdx && w.col === cIdx);
+}
+
+function focusWarningByIndex(targetIdx: number) {
+  const list = sortedWarnings.value;
+  if (list.length === 0) return;
+  const wrapped = ((targetIdx % list.length) + list.length) % list.length;
+  activeWarnIdx.value = wrapped;
+  const w = list[wrapped];
+  nextTick(() => {
+    const td = spreadsheetWrapRef.value?.querySelector<HTMLElement>(
+      `td[data-cell-key="${w.row}-${w.col}"]`
+    );
+    if (td) {
+      td.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
+      const inp = td.querySelector<HTMLInputElement>("input.cell-input");
+      inp?.focus({ preventScroll: true });
+    }
+    if (showPreview.value && imageStageRef.value && activeSheet.value) {
+      const totalRows = Math.max(1, activeSheet.value.rows?.length || 1);
+      const ratio = Math.min(0.96, Math.max(0, (w.row + 0.5) / totalRows));
+      const maxScroll = Math.max(0, imageStageRef.value.scrollHeight - imageStageRef.value.clientHeight);
+      if (maxScroll > 20) {
+        imageStageRef.value.scrollTo({
+          top: Math.round(maxScroll * ratio),
+          behavior: "smooth",
+        });
+      }
+    }
+  });
+}
+
+function jumpPrevWarning() {
+  focusWarningByIndex(activeWarnIdx.value - 1);
+}
+
+function jumpNextWarning() {
+  if (sortedWarnings.value.length <= 1) {
+    focusWarningByIndex(0);
+    return;
+  }
+  focusWarningByIndex(activeWarnIdx.value + 1);
+}
+
+function onCellClick(rIdx: number, cIdx: number) {
+  const idx = sortedWarnings.value.findIndex((w) => w.row === rIdx && w.col === cIdx);
+  if (idx >= 0) {
+    activeWarnIdx.value = idx;
+  }
+}
+
+async function applyCandidateToCurrentWarning(val: string) {
+  const w = currentWarn.value;
+  if (!w) return;
+  const { row, col } = w;
+  updateCell(row, col, val);
+  await nextTick();
+  await handleCellBlur(row, col);
+  if (sortedWarnings.value.length > 0) {
+    focusWarningByIndex(Math.min(activeWarnIdx.value, sortedWarnings.value.length - 1));
+  }
+}
+
+function dismissCurrentWarning() {
+  const w = currentWarn.value;
+  if (!w) return;
+  const next = cloneQuotations();
+  const sh = getMutableTargetSheet(next);
+  if (!sh) return;
+  sh.warnings = sh.warnings.filter((item) => !(item.row === w.row && item.col === w.col));
+  emit("update:quotations", next);
+  nextTick(() => {
+    if (sortedWarnings.value.length > 0) {
+      focusWarningByIndex(Math.min(activeWarnIdx.value, sortedWarnings.value.length - 1));
+    }
+  });
+}
 
 function selectQuotation(idx: number) {
   activeQuoteIdx.value = idx;

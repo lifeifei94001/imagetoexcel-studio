@@ -388,8 +388,8 @@ export async function splitLongImageSmart(file: File): Promise<SmartSlicePlan> {
       const origW = img.width;
       const origH = img.height;
 
-      // 常规尺寸图片无需切片
-      if (origH <= 1450 || origH / Math.max(1, origW) < 1.35) {
+      // 常规尺寸图片无需切片；但宽而高的高密长表（height > 1850，如多列财务报表/宽报价单）无论纵横比均进入智能切片防丢行
+      if (origH <= 1450 || (origH <= 1850 && origH / Math.max(1, origW) < 1.35)) {
         resolve({
           files: [await prepareImageForUpload(file)],
           seamMode: "single",
@@ -481,7 +481,7 @@ export async function splitLongImageSmart(file: File): Promise<SmartSlicePlan> {
         const srcH = bodyH / scale;
         ctx.drawImage(img, 0, srcY, origW, srcH, 0, bodyDrawY, targetW, bodyH);
 
-        const blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, "image/jpeg", 0.96));
+        const blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, "image/jpeg", 0.88));
         if (blob) {
           slices.push(new File([blob], `${stem}_part${i + 1}.jpg`, { type: "image/jpeg" }));
         }

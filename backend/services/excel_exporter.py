@@ -220,7 +220,32 @@ def _populate_worksheet(ws: Any, sheet_data: Dict[str, Any]) -> None:
     def _is_note_column(header_text: str) -> bool:
         return any(
             k in header_text.lower()
-            for k in ("备注", "蓝光", "彩点", "面容", "拆修", "扣费", "扣钱", "扣款", "弹窗", "说明", "规则", "注意", "详细", "奖惩", "note", "remark")
+            for k in (
+                "备注",
+                "蓝光",
+                "彩点",
+                "面容",
+                "拆修",
+                "扣费",
+                "扣钱",
+                "扣款",
+                "扣项",
+                "减项",
+                "扣分",
+                "加减价",
+                "加价",
+                "减价",
+                "收机标准",
+                "成色要求",
+                "弹窗",
+                "说明",
+                "规则",
+                "注意",
+                "详细",
+                "奖惩",
+                "note",
+                "remark",
+            )
         )
 
     def _is_capacity_column(header_text: str) -> bool:
